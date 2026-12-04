@@ -1,5 +1,6 @@
 """Safely preview or delete Cloudflare Gateway lists by a confirmed literal prefix."""
 import os
+import re
 import sys
 import time
 import requests
@@ -27,11 +28,43 @@ def main() -> int:
         "Content-Type": "application/json",
     }
     client = requests.Session()
-    all_lists = []
-    page = 1
-    per_page = 100
 
-    while True:
+    def fetch_all(endpoint: str) -> list:
+        results = []
+        page = 1
+        per_page = 100
+        while True:
+            response = client.get(
+                endpoint,
+                headers=headers,
+                params={"page": page, "per_page": per_page},
+                timeout=60,
+            )
+            if response.status_code == 429:
+                time.sleep(int(response.headers.get("Retry-After", "5")))
+                continue
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("success") is not True:
+                raise RuntimeError(f"Cloudflare query failed: {payload.get('errors', [])}")
+            batch = payload.get("result") or []
+            results.extend(batch)
+            info = payload.get("result_info") or {}
+            total = info.get("total_count")
+            actual_per_page = info.get("per_page", per_page)
+            if not batch or (total is not None and page * actual_per_page >= total):
+                break
+            page += 1
+        return results
+
+    all_lists = fetch_all(base)
+    rules_url = base.rsplit("/lists", 1)[0] + "/rules"
+    all_rules = fetch_all(rules_url)
+    referenced_ids = set()
+    for rule in all_rules:
+        referenced_ids.update(re.findall(r"\$([0-9a-fA-F-]{32,36})", rule.get("traffic") or ""))
+
+    while False:
         response = client.get(
             base,
             headers=headers,
@@ -46,20 +79,18 @@ def main() -> int:
         if payload.get("success") is not True:
             raise RuntimeError(f"Cloudflare list query failed: {payload.get('errors', [])}")
 
-        batch = payload.get("result") or []
-        all_lists.extend(batch)
-        info = payload.get("result_info") or {}
-        total = info.get("total_count")
-        actual_per_page = info.get("per_page", per_page)
-        if not batch or (total is not None and page * actual_per_page >= total):
-            break
-        page += 1
-
     targets = [
         item for item in all_lists
         if item.get("name", "").startswith(PREFIX)
     ]
-    print(f"Total Gateway lists: {len(all_lists)} | Matching {PREFIX!r}: {len(targets)}")
+    protected = [item for item in targets if item.get("id") in referenced_ids]
+    targets = [item for item in targets if item.get("id") not in referenced_ids]
+    print(
+        f"Total Gateway lists: {len(all_lists)} | Matching {PREFIX!r}: "
+        f"{len(targets) + len(protected)} | Protected (referenced): {len(protected)}"
+    )
+    for item in protected:
+        print("SKIP (referenced by a Gateway policy):", item.get("name"))
     if not targets:
         print("No matching lists found.")
         return 0
