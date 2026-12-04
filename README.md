@@ -27,7 +27,7 @@ Cloudflare evaluates policies within a DNS policy builder by ascending precedenc
 - Projected list-capacity guard before resource writes.
 - Best-effort rollback of successfully patched lists when another patch in the same batch fails.
 - Serialized GitHub Actions resource writes.
-- Safe, dry-run-first generic list-prefix deletion.
+- Safe, dry-run-first generic list-prefix deletion that skips lists still referenced by Gateway policies.
 - Offline unit tests.
 
 ## Cloudflare account limits
@@ -73,8 +73,8 @@ If a legitimate upstream release drops below the minimum or crosses the shrink t
 ## GitHub Actions
 
 - **Cloudflare Gateway Adblock Updater** runs every three hours and can also be started manually.
-- **Cloudflare Gateway Cleanup** removes only the updater-owned HaGeZi policy and recognized lists. Use it only when you intentionally want to remove this updater.
-- **Delete Gateway Lists by Prefix** defaults to dry-run. It rejects blank/short prefixes and wildcard characters, and requires the exact prefix to be entered again before deletion.
+- **Cloudflare Gateway Cleanup** removes only the updater-owned HaGeZi policy and recognized lists that are not referenced by another Gateway policy. Use it only when you intentionally want to remove this updater.
+- **Delete Gateway Lists by Prefix** defaults to dry-run. It rejects blank/short prefixes and wildcard characters, requires the exact prefix to be entered again before deletion, and skips lists still referenced by any Gateway policy.
 - **Tests** runs an offline unit test suite on supported Python versions.
 
 Updater, cleanup, and generic deletion workflows share a concurrency group so they do not write Gateway resources simultaneously.
