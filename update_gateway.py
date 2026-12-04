@@ -402,9 +402,12 @@ def get_all_paginated(endpoint: str, per_page: int = 100) -> List[Dict]:
             all_items.extend(items)
             
             result_info = data.get('result_info') or {}
-            total_count = result_info.get('total_count', 0)
-            
-            if page * result_info.get('per_page', per_page) >= total_count or not items:
+            total_count = result_info.get('total_count')
+            actual_per_page = result_info.get('per_page', per_page)
+
+            if not items or (
+                total_count is not None and page * actual_per_page >= total_count
+            ):
                 break
             
             page += 1
@@ -722,24 +725,10 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     if not fetched:
         return {'success': False, 'filter': filter_name}
 
-    # Parse domains from source and extract version
-    lines = content.splitlines()
-    target_domains = set()
-    current_version = None
-    
-    for line in lines:
-        line = line.strip()
-        
-        # Extract version from header
-        if line.startswith('# Version:') and not current_version:
-            current_version = line.replace('# Version:', '').strip()
-            logger.info(f"🚿 Extracted version from blocklist: {current_version}")
-        
-        # Parse domains
-        if line and not line.startswith('#'):
-            normalized_domain = line.rstrip('.').lower()
-            if is_valid_domain(normalized_domain):
-                target_domains.add(normalized_domain)
+    # Parse and normalize domains from the source.
+    target_domains, current_version = parse_blocklist(content)
+    if current_version:
+        logger.info(f"🚿 Extracted version from blocklist: {current_version}")
 
     logger.info(f"🎯 Target domains: {len(target_domains):,}")
 
@@ -888,15 +877,20 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     projected_list_count = estimate_final_list_count(
         len(cached_lists), empty_managed_count, len(chunks_to_create)
     )
-    if projected_list_count > MAX_GATEWAY_LISTS and projected_list_count > len(cached_lists):
+    # New lists are created before obsolete empty lists are removed, so guard
+    # the temporary peak rather than only the final projected count.
+    temporary_list_count = len(cached_lists) + len(chunks_to_create)
+    if temporary_list_count > MAX_GATEWAY_LISTS and temporary_list_count > len(cached_lists):
         raise RuntimeError(
-            f"Update needs {projected_list_count} Gateway lists, above "
-            f"MAX_GATEWAY_LISTS={MAX_GATEWAY_LISTS}; no list changes were started."
+            f"Update may temporarily need {temporary_list_count} Gateway lists "
+            f"(after cleanup: {projected_list_count}), above MAX_GATEWAY_LISTS="
+            f"{MAX_GATEWAY_LISTS}; no list changes were started."
         )
-    if projected_list_count >= MAX_LISTS_WARNING:
+    if temporary_list_count >= MAX_LISTS_WARNING:
         logger.warning(
-            "⚠️ Projected Gateway list usage: %s/%s. Confirm this ceiling matches your account quota.",
-            projected_list_count, MAX_GATEWAY_LISTS
+            "⚠️ Peak Gateway list usage may reach %s/%s before cleanup "
+            "(projected after cleanup: %s).",
+            temporary_list_count, MAX_GATEWAY_LISTS, projected_list_count
         )
 
     # Track successful list mutations so a failed batch can be compensated.
@@ -986,6 +980,12 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
         created_ids = asyncio.run(create_new_chunks())
         new_list_ids = [lid for lid in created_ids if lid]
         if len(new_list_ids) != len(chunks):
+            rollback_failures = asyncio.run(rollback_patches(successfully_patched))
+            if rollback_failures:
+                logger.error(
+                    "🚫 Rollback incomplete for existing lists: %s",
+                    ", ".join(rollback_failures)
+                )
             if new_list_ids:
                 cleanup_candidates = [
                     {'id': list_id, 'name': f"{list_prefix}partial-{index + 1}"}
