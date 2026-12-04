@@ -34,15 +34,21 @@ def main() -> int:
         page = 1
         per_page = 100
         while True:
-            response = client.get(
-                endpoint,
+            attempts = 0
+            while True:
+                response = client.get(
+                    endpoint,
                 headers=headers,
                 params={"page": page, "per_page": per_page},
-                timeout=60,
-            )
-            if response.status_code == 429:
-                time.sleep(int(response.headers.get("Retry-After", "5")))
-                continue
+                    timeout=60,
+                )
+                if response.status_code == 429:
+                    attempts += 1
+                    if attempts >= 5:
+                        raise RuntimeError("Cloudflare rate limit persisted after five attempts.")
+                    time.sleep(int(response.headers.get("Retry-After", "5")))
+                    continue
+                break
             response.raise_for_status()
             payload = response.json()
             if payload.get("success") is not True:
@@ -63,21 +69,6 @@ def main() -> int:
     referenced_ids = set()
     for rule in all_rules:
         referenced_ids.update(re.findall(r"\$([0-9a-fA-F-]{32,36})", rule.get("traffic") or ""))
-
-    while False:
-        response = client.get(
-            base,
-            headers=headers,
-            params={"page": page, "per_page": per_page},
-            timeout=60,
-        )
-        if response.status_code == 429:
-            time.sleep(int(response.headers.get("Retry-After", "5")))
-            continue
-        response.raise_for_status()
-        payload = response.json()
-        if payload.get("success") is not True:
-            raise RuntimeError(f"Cloudflare list query failed: {payload.get('errors', [])}")
 
     targets = [
         item for item in all_lists
