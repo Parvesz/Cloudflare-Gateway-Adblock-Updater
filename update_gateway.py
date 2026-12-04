@@ -155,7 +155,14 @@ def should_update_filter(
     """
     filter_name = filter_config['name']
     policy_name = filter_name
-    
+
+    # Detect a name collision before source or list mutation.
+    policy = next((rule for rule in cached_rules if rule.get('name') == policy_name), None)
+    if policy and not is_managed_policy(policy, filter_name):
+        raise RuntimeError(
+            f"Policy name collision: '{policy_name}' exists but is not owned by {MANAGED_BY}."
+        )
+
     # Fresh start if flag set
     if Fresh_Start:
         return True, None, "Fresh_Start enabled"
