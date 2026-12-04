@@ -19,23 +19,29 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 # Get env vars from GitHub secrets
-api_token = os.environ.get('CLOUDFLARE_API_TOKEN')
-account_id = os.environ.get('CLOUDFLARE_ACCOUNT_ID')
+api_token = os.environ.get('CLOUDFLARE_API_TOKEN', '')
+account_id = os.environ.get('CLOUDFLARE_ACCOUNT_ID', '')
 
-if not api_token or not account_id:
-    logger.error("🚫 Missing API token or account ID.")
-    sys.exit(1)
+def ensure_credentials() -> None:
+    """Validate credentials at execution time so utility functions can be tested."""
+    if not api_token or not account_id:
+        raise RuntimeError("Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID.")
 
 # Configuration
 REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', '30'))
 MAX_RETRIES = 3
 BACKOFF_FACTOR = 5
 CHUNK_SIZE = 1000
-MAX_LISTS_WARNING = 900
-API_DELAY = 0.5   # Small delay between requests to avoid rate limiting
+MAX_GATEWAY_LISTS = int(os.environ.get('MAX_GATEWAY_LISTS', '300'))
+MAX_LISTS_WARNING = int(os.environ.get('MAX_LISTS_WARNING', '270'))
+MIN_DOMAIN_COUNT = int(os.environ.get('MIN_DOMAIN_COUNT', '100000'))
+MAX_DOMAIN_SHRINK_PERCENT = float(os.environ.get('MAX_DOMAIN_SHRINK_PERCENT', '50'))
+ALLOW_LARGE_SHRINK = os.environ.get('ALLOW_LARGE_SHRINK', 'false').lower() == 'true'
+MANAGED_BY = "Cloudflare-Gateway-Adblock-Updater"
+API_DELAY = 0.5
 
 # Async configuration
-MAX_CONCURRENT_REQUESTS = int(os.environ.get('MAX_CONCURRENT_REQUESTS', '5'))
+MAX_CONCURRENT_REQUESTS = max(1, int(os.environ.get('MAX_CONCURRENT_REQUESTS', '5')))
 
 # Version tracking configuration
 Fresh_Start = os.environ.get('FRESH_START', 'false').lower() == 'true'
@@ -83,24 +89,16 @@ def extract_version_from_description(description: str) -> Optional[str]:
     return None
 
 def load_versions_from_policies(cached_rules: List[Dict]) -> Dict[str, str]:
-    """
-    Load versions from all policies by extracting from their descriptions.
-    Returns: dict mapping filter_name -> version
-    """
+    """Load versions only from policies owned by this updater."""
     versions = {}
-    
-    for rule in cached_rules:
-        rule_name = rule.get('name', '')
-        # Check if this is a Hagezi policy (starts with "Hagezi")
-        if rule_name.startswith('Hagezi'):
-            filter_name = rule_name
-            description = rule.get('description', '')
-            version = extract_version_from_description(description)
-            
+    for filter_config in blocklists:
+        filter_name = filter_config['name']
+        rule = next((item for item in cached_rules if item.get('name') == filter_name), None)
+        if rule and is_managed_policy(rule, filter_name):
+            version = extract_version_from_description(rule.get('description', ''))
             if version:
                 versions[filter_name] = version
                 logger.debug(f"💾 Loaded version for {filter_name}: {version}")
-    
     return versions
 
 def build_description_with_version(filter_name: str, list_count: int, 
@@ -109,11 +107,12 @@ def build_description_with_version(filter_name: str, list_count: int,
     Build policy description with version info.
     Format: "Block domains from {filter_name} ({list_count} lists, {domain_count} domains), Version: {version}"
     """
-    base_description = f"Block domains from {filter_name} ({list_count} lists, {domain_count} domains)"
-    
+    base_description = (
+        f"{MANAGED_BY}; Block domains from "
+        f"{filter_name} ({list_count} lists, {domain_count} domains)"
+    )
     if version:
         return f"{base_description}, Version: {version}"
-    
     return base_description
 
 def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: Optional[str], backup_url3: Optional[str], filter_name: str) -> Optional[str]:
@@ -125,6 +124,7 @@ def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: O
             # Use iter_lines to handle gzip/encoding correctly and avoid downloading full file
             with requests.get(fetch_url, timeout=REQUEST_TIMEOUT, stream=True) as response:
                 if response.status_code == 200:
+                    response.raise_for_status()
                     # Scan first 15 lines for version info (most headers are at the top)
                     for i, line in enumerate(response.iter_lines(decode_unicode=True)):
                         if i > 15:
@@ -144,7 +144,11 @@ def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: O
     logger.warning(f"  ⚠️ No version info found for {filter_name}")
     return None
 
-def should_update_filter(filter_config: Dict, cached_rules: List[Dict]) -> tuple:
+def should_update_filter(
+    filter_config: Dict,
+    cached_rules: List[Dict],
+    cached_lists: Optional[List[Dict]] = None
+) -> tuple:
     """
     Check if a filter needs updating based on version comparison AND policy existence.
     Returns: (should_update: bool, current_version: str, reason: str)
@@ -173,13 +177,25 @@ def should_update_filter(filter_config: Dict, cached_rules: List[Dict]) -> tuple
         logger.warning(f"  ⚠️ Could not determine version, will update to be safe")
         return True, None, "Version unknown"
     
-    # Find the policy in Cloudflare
-    policy = next((rule for rule in cached_rules if rule['name'] == policy_name), None)
-    
+    # Manage only the exact policy created by this project.
+    policy = next((rule for rule in cached_rules if rule.get('name') == policy_name), None)
     if not policy:
         logger.info(f"  ❓ No existing policy found, first run for {filter_name}")
         return True, current_version, "First run (no policy)"
-    
+    if not is_managed_policy(policy, filter_name):
+        raise RuntimeError(
+            f"Policy name collision: '{policy_name}' exists but is not owned by {MANAGED_BY}."
+        )
+
+    managed_lists = [item for item in (cached_lists or []) if is_managed_list(item, filter_name)]
+    health_issues = policy_health_issues(
+        policy, filter_name, [item.get('id') for item in managed_lists],
+        filter_config.get('priority')
+    )
+    if health_issues:
+        logger.warning("  ⚠️ Policy health check failed: %s", "; ".join(health_issues))
+        return True, current_version, "Policy health check failed"
+
     # Extract version from policy description
     policy_description = policy.get('description', '')
     cached_version = extract_version_from_description(policy_description)
@@ -257,11 +273,107 @@ def check_api_response(response: requests.Response, action: str) -> Dict:
     return data
 
 def is_valid_domain(domain: str) -> bool:
-    """Validate domain format."""
+    """Validate a bare DNS domain from an only-domains source."""
     if not domain or len(domain) > 253:
         return False
     pattern = r'(?i)^([a-z0-9]+(-+[a-z0-9]+)*\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
     return bool(re.match(pattern, domain.lower()))
+
+
+def parse_blocklist(content: str) -> tuple:
+    """Parse and normalize bare domains from the configured only-domains file."""
+    domains = set()
+    version = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith('#'):
+            if line.startswith('# Version:') and not version:
+                version = line.partition(':')[2].strip() or None
+            continue
+        domain = line.rstrip('.').lower()
+        if is_valid_domain(domain):
+            domains.add(domain)
+    return domains, version
+
+
+def is_managed_list(item: Dict, filter_name: str) -> bool:
+    """Recognize updater lists, including lists created by earlier versions."""
+    prefix = f"{filter_name.replace(' ', '_')}_List_"
+    description = item.get('description', '').lower()
+    return item.get('name', '').startswith(prefix) and (
+        MANAGED_BY.lower() in description
+        or f"{filter_name} chunk".lower() in description
+    )
+
+
+def is_managed_policy(rule: Dict, filter_name: str) -> bool:
+    """Recognize the exact updater policy and legacy policy descriptions."""
+    if rule.get('name') != filter_name:
+        return False
+    description = rule.get('description', '').lower()
+    return MANAGED_BY.lower() in description or (
+        f"block domains from {filter_name}".lower() in description
+    )
+
+
+def policy_health_issues(
+    rule: Dict, filter_name: str, list_ids: List[str], expected_precedence: Optional[int]
+) -> List[str]:
+    """Return configuration drift that must be repaired before an update can be skipped."""
+    issues = []
+    if rule.get('action') != 'block':
+        issues.append("action is not block")
+    if rule.get('enabled') is not True:
+        issues.append("policy is disabled")
+    if rule.get('filters') != ['dns']:
+        issues.append("policy is not DNS-only")
+    traffic = rule.get('traffic', '')
+    if not traffic:
+        issues.append("traffic expression is empty")
+    expected_refs = {str(value) for value in list_ids if value}
+    found_refs = set(re.findall(r'\$([0-9a-fA-F-]{36})', traffic))
+    if expected_refs != found_refs:
+        issues.append("policy list references do not match updater-owned lists")
+    if expected_precedence is not None and rule.get('precedence') != expected_precedence:
+        issues.append("policy precedence differs from configuration")
+    return issues
+
+
+def validate_blocklist_size(
+    target_domains: set,
+    previous_domain_count: int,
+    minimum_domain_count: Optional[int] = None,
+    max_shrink_percent: Optional[float] = None,
+    allow_large_shrink: Optional[bool] = None
+) -> None:
+    """Reject empty, unexpectedly small, or sharply reduced blocklist sources."""
+    minimum = MIN_DOMAIN_COUNT if minimum_domain_count is None else minimum_domain_count
+    shrink_limit = MAX_DOMAIN_SHRINK_PERCENT if max_shrink_percent is None else max_shrink_percent
+    allow_shrink = ALLOW_LARGE_SHRINK if allow_large_shrink is None else allow_large_shrink
+    if not target_domains:
+        raise ValueError("Blocklist contains zero valid domains; refusing to modify Gateway.")
+    if len(target_domains) < minimum:
+        raise ValueError(
+            f"Blocklist has only {len(target_domains):,} domains; minimum is {minimum:,}."
+        )
+    if previous_domain_count and not allow_shrink:
+        drop_percent = 100 * (previous_domain_count - len(target_domains)) / previous_domain_count
+        if drop_percent > shrink_limit:
+            raise ValueError(
+                f"Blocklist shrank by {drop_percent:.1f}% "
+                f"({previous_domain_count:,} to {len(target_domains):,}); "
+                f"limit is {shrink_limit:.1f}%. Set ALLOW_LARGE_SHRINK=true "
+                "for one intentional large reduction."
+            )
+
+
+def estimate_final_list_count(
+    account_list_count: int, empty_managed_lists: int, new_lists_required: int
+) -> int:
+    """Estimate total Gateway lists after empty updater lists are removed."""
+    return account_list_count - empty_managed_lists + new_lists_required
 
 def chunker(seq: List[str], size: int):
     """Split a sequence into chunks of specified size."""
