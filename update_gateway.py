@@ -899,24 +899,53 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
             projected_list_count, MAX_GATEWAY_LISTS
         )
 
-    # Execute patches
-    async def execute_patches():
+    # Track successful list mutations so a failed batch can be compensated.
+    successfully_patched = []
+
+    async def rollback_patches(list_ids: List[str]) -> List[str]:
+        if not list_ids:
+            return []
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         async with aiohttp.ClientSession(headers=headers) as session:
             tasks = []
+            for list_id in list_ids:
+                patch_data = patches[list_id]
+                list_name = next(
+                    (item['name'] for item in existing_lists if item['id'] == list_id), list_id
+                )
+                tasks.append(async_patch_list(
+                    session, semaphore, list_id, f"rollback {list_name}",
+                    patch_data['append'], patch_data['remove']
+                ))
+            results = await asyncio.gather(*tasks)
+        return [list_id for list_id, ok in zip(list_ids, results) if not ok]
+
+    async def execute_patches():
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+        patch_ids = list(patches.keys())
+        async with aiohttp.ClientSession(headers=headers) as session:
+            tasks = []
             for list_id, patch_data in patches.items():
-                list_name = next((item['name'] for item in existing_lists if item['id'] == list_id), list_id)
+                list_name = next(
+                    (item['name'] for item in existing_lists if item['id'] == list_id), list_id
+                )
                 tasks.append(async_patch_list(
                     session, semaphore, list_id, list_name,
                     patch_data['remove'], patch_data['append']
                 ))
             results = await asyncio.gather(*tasks)
-            failed = [
-                next((item['name'] for item in existing_lists if item['id'] == list_id), list_id)
-                for list_id, result in zip(patches.keys(), results) if not result
-            ]
-            if failed:
-                raise RuntimeError("List patch failures; policy was not advanced: " + ", ".join(failed))
+        successful_ids = [list_id for list_id, ok in zip(patch_ids, results) if ok]
+        failed_names = [
+            next((item['name'] for item in existing_lists if item['id'] == list_id), list_id)
+            for list_id, ok in zip(patch_ids, results) if not ok
+        ]
+        if failed_names:
+            rollback_failures = await rollback_patches(successful_ids)
+            details = "List patch failures: " + ", ".join(failed_names)
+            if rollback_failures:
+                details += "; rollback failed for list IDs: " + ", ".join(rollback_failures)
+            raise RuntimeError(details + "; policy was not advanced.")
+        successfully_patched.extend(successful_ids)
 
     if patches:
         logger.info(f"⚡ Executing {len(patches)} patches...")
