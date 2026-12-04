@@ -45,6 +45,26 @@ Other source safeguards:
 
 The live audit also found stale chunk-description denominators (the list descriptions say `/277` while 246 managed lists exist). This is metadata drift; the audit reports it but does not rewrite Cloudflare lists.
 
+## Metadata-only list description repair
+
+The live inspection found 246 updater-owned HaGeZi Pro++ lists numbered 1 through 246. Of these, 240 descriptions still use the stale denominator `/277`; six already use `/246`. This is description metadata drift, not evidence of missing domains.
+
+A repair utility is included, but it is **dry-run by default**. It validates the exact managed policy, the complete list-reference set, contiguous list numbering, ownership descriptions, and absence of references from other policies. It plans description-only updates; it does not rebuild lists, upload domains, append/remove items, rename lists, or change policies.
+
+Run a preview:
+
+```bash
+python repair_list_descriptions.py
+```
+
+Only after reviewing the preview, an operator can explicitly apply the exact reviewed number of changes:
+
+```bash
+python repair_list_descriptions.py --apply --expected-change-count 240
+```
+
+The apply mode sends only each list's existing `name` and corrected `description` to Cloudflare's list-update endpoint (no `items` field), rechecks each description before writing, and verifies the list item count afterward. Do not run apply if the fresh preview no longer reports the reviewed change count. The utility is not scheduled and is not part of the automatic updater workflow.
+
 ## Setup
 
 1. Fork this repository.
