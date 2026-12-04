@@ -735,8 +735,10 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
             logger.info(f"🚿 Extracted version from blocklist: {current_version}")
         
         # Parse domains
-        if line and not line.startswith('#') and is_valid_domain(line):
-            target_domains.add(line)
+        if line and not line.startswith('#'):
+            normalized_domain = line.rstrip('.').lower()
+            if is_valid_domain(normalized_domain):
+                target_domains.add(normalized_domain)
 
     logger.info(f"🎯 Target domains: {len(target_domains):,}")
 
