@@ -388,6 +388,22 @@ def validate_blocklist_size(
             )
 
 
+def resolve_gateway_list_limit(configured_limit: int, current_list_count: int) -> int:
+    """Use an explicit verified ceiling, or default to current usage (no list growth)."""
+    if current_list_count < 0:
+        raise ValueError("Current Gateway list count cannot be negative.")
+    if configured_limit < 0:
+        raise ValueError("MAX_GATEWAY_LISTS cannot be negative.")
+    if configured_limit == 0:
+        return current_list_count
+    if configured_limit < current_list_count:
+        raise ValueError(
+            f"Configured MAX_GATEWAY_LISTS={configured_limit} is below current usage "
+            f"({current_list_count}); refusing to run with an impossible ceiling."
+        )
+    return configured_limit
+
+
 def estimate_final_list_count(
     account_list_count: int, empty_managed_lists: int, new_lists_required: int
 ) -> int:
