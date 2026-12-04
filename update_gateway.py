@@ -19,23 +19,29 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 logger = logging.getLogger(__name__)
 
 # Get env vars from GitHub secrets
-api_token = os.environ.get('CLOUDFLARE_API_TOKEN')
-account_id = os.environ.get('CLOUDFLARE_ACCOUNT_ID')
+api_token = os.environ.get('CLOUDFLARE_API_TOKEN', '')
+account_id = os.environ.get('CLOUDFLARE_ACCOUNT_ID', '')
 
-if not api_token or not account_id:
-    logger.error("🚫 Missing API token or account ID.")
-    sys.exit(1)
+def ensure_credentials() -> None:
+    """Validate credentials at execution time so utility functions can be tested."""
+    if not api_token or not account_id:
+        raise RuntimeError("Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID.")
 
 # Configuration
 REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', '30'))
 MAX_RETRIES = 3
 BACKOFF_FACTOR = 5
 CHUNK_SIZE = 1000
-MAX_LISTS_WARNING = 900
-API_DELAY = 0.5   # Small delay between requests to avoid rate limiting
+MAX_GATEWAY_LISTS = int(os.environ.get('MAX_GATEWAY_LISTS', '300'))
+MAX_LISTS_WARNING = int(os.environ.get('MAX_LISTS_WARNING', '270'))
+MIN_DOMAIN_COUNT = int(os.environ.get('MIN_DOMAIN_COUNT', '100000'))
+MAX_DOMAIN_SHRINK_PERCENT = float(os.environ.get('MAX_DOMAIN_SHRINK_PERCENT', '50'))
+ALLOW_LARGE_SHRINK = os.environ.get('ALLOW_LARGE_SHRINK', 'false').lower() == 'true'
+MANAGED_BY = "Cloudflare-Gateway-Adblock-Updater"
+API_DELAY = 0.5
 
 # Async configuration
-MAX_CONCURRENT_REQUESTS = int(os.environ.get('MAX_CONCURRENT_REQUESTS', '5'))
+MAX_CONCURRENT_REQUESTS = max(1, int(os.environ.get('MAX_CONCURRENT_REQUESTS', '5')))
 
 # Version tracking configuration
 Fresh_Start = os.environ.get('FRESH_START', 'false').lower() == 'true'
@@ -83,24 +89,16 @@ def extract_version_from_description(description: str) -> Optional[str]:
     return None
 
 def load_versions_from_policies(cached_rules: List[Dict]) -> Dict[str, str]:
-    """
-    Load versions from all policies by extracting from their descriptions.
-    Returns: dict mapping filter_name -> version
-    """
+    """Load versions only from policies owned by this updater."""
     versions = {}
-    
-    for rule in cached_rules:
-        rule_name = rule.get('name', '')
-        # Check if this is a Hagezi policy (starts with "Hagezi")
-        if rule_name.startswith('Hagezi'):
-            filter_name = rule_name
-            description = rule.get('description', '')
-            version = extract_version_from_description(description)
-            
+    for filter_config in blocklists:
+        filter_name = filter_config['name']
+        rule = next((item for item in cached_rules if item.get('name') == filter_name), None)
+        if rule and is_managed_policy(rule, filter_name):
+            version = extract_version_from_description(rule.get('description', ''))
             if version:
                 versions[filter_name] = version
                 logger.debug(f"💾 Loaded version for {filter_name}: {version}")
-    
     return versions
 
 def build_description_with_version(filter_name: str, list_count: int, 
@@ -109,11 +107,12 @@ def build_description_with_version(filter_name: str, list_count: int,
     Build policy description with version info.
     Format: "Block domains from {filter_name} ({list_count} lists, {domain_count} domains), Version: {version}"
     """
-    base_description = f"Block domains from {filter_name} ({list_count} lists, {domain_count} domains)"
-    
+    base_description = (
+        f"{MANAGED_BY}; Block domains from "
+        f"{filter_name} ({list_count} lists, {domain_count} domains)"
+    )
     if version:
         return f"{base_description}, Version: {version}"
-    
     return base_description
 
 def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: Optional[str], backup_url3: Optional[str], filter_name: str) -> Optional[str]:
@@ -125,6 +124,7 @@ def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: O
             # Use iter_lines to handle gzip/encoding correctly and avoid downloading full file
             with requests.get(fetch_url, timeout=REQUEST_TIMEOUT, stream=True) as response:
                 if response.status_code == 200:
+                    response.raise_for_status()
                     # Scan first 15 lines for version info (most headers are at the top)
                     for i, line in enumerate(response.iter_lines(decode_unicode=True)):
                         if i > 15:
@@ -144,14 +144,25 @@ def fetch_blocklist_version(url: str, backup_url1: Optional[str], backup_url2: O
     logger.warning(f"  ⚠️ No version info found for {filter_name}")
     return None
 
-def should_update_filter(filter_config: Dict, cached_rules: List[Dict]) -> tuple:
+def should_update_filter(
+    filter_config: Dict,
+    cached_rules: List[Dict],
+    cached_lists: Optional[List[Dict]] = None
+) -> tuple:
     """
     Check if a filter needs updating based on version comparison AND policy existence.
     Returns: (should_update: bool, current_version: str, reason: str)
     """
     filter_name = filter_config['name']
     policy_name = filter_name
-    
+
+    # Detect a name collision before source or list mutation.
+    policy = next((rule for rule in cached_rules if rule.get('name') == policy_name), None)
+    if policy and not is_managed_policy(policy, filter_name):
+        raise RuntimeError(
+            f"Policy name collision: '{policy_name}' exists but is not owned by {MANAGED_BY}."
+        )
+
     # Fresh start if flag set
     if Fresh_Start:
         return True, None, "Fresh_Start enabled"
@@ -173,13 +184,25 @@ def should_update_filter(filter_config: Dict, cached_rules: List[Dict]) -> tuple
         logger.warning(f"  ⚠️ Could not determine version, will update to be safe")
         return True, None, "Version unknown"
     
-    # Find the policy in Cloudflare
-    policy = next((rule for rule in cached_rules if rule['name'] == policy_name), None)
-    
+    # Manage only the exact policy created by this project.
+    policy = next((rule for rule in cached_rules if rule.get('name') == policy_name), None)
     if not policy:
         logger.info(f"  ❓ No existing policy found, first run for {filter_name}")
         return True, current_version, "First run (no policy)"
-    
+    if not is_managed_policy(policy, filter_name):
+        raise RuntimeError(
+            f"Policy name collision: '{policy_name}' exists but is not owned by {MANAGED_BY}."
+        )
+
+    managed_lists = [item for item in (cached_lists or []) if is_managed_list(item, filter_name)]
+    health_issues = policy_health_issues(
+        policy, filter_name, [item.get('id') for item in managed_lists],
+        filter_config.get('priority')
+    )
+    if health_issues:
+        logger.warning("  ⚠️ Policy health check failed: %s", "; ".join(health_issues))
+        return True, current_version, "Policy health check failed"
+
     # Extract version from policy description
     policy_description = policy.get('description', '')
     cached_version = extract_version_from_description(policy_description)
@@ -257,11 +280,119 @@ def check_api_response(response: requests.Response, action: str) -> Dict:
     return data
 
 def is_valid_domain(domain: str) -> bool:
-    """Validate domain format."""
+    """Validate a bare DNS domain from an only-domains source."""
     if not domain or len(domain) > 253:
         return False
     pattern = r'(?i)^([a-z0-9]+(-+[a-z0-9]+)*\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$'
     return bool(re.match(pattern, domain.lower()))
+
+
+def parse_blocklist(content: str) -> tuple:
+    """Parse and normalize bare domains from the configured only-domains file."""
+    domains = set()
+    version = None
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith('#'):
+            if line.startswith('# Version:') and not version:
+                version = line.partition(':')[2].strip() or None
+            continue
+        domain = line.rstrip('.').lower()
+        if is_valid_domain(domain):
+            domains.add(domain)
+    return domains, version
+
+
+def is_managed_list(item: Dict, filter_name: str) -> bool:
+    """Recognize updater lists, including lists created by earlier versions."""
+    prefix = f"{filter_name.replace(' ', '_')}_List_"
+    description = item.get('description', '').lower()
+    return item.get('name', '').startswith(prefix) and (
+        MANAGED_BY.lower() in description
+        or f"{filter_name} chunk".lower() in description
+    )
+
+
+def is_managed_policy(rule: Dict, filter_name: str) -> bool:
+    """Recognize the exact updater policy and legacy policy descriptions."""
+    if rule.get('name') != filter_name:
+        return False
+    description = rule.get('description', '').lower()
+    return MANAGED_BY.lower() in description or (
+        f"block domains from {filter_name}".lower() in description
+    )
+
+
+def referenced_list_ids(rules: List[Dict], excluded_policy_ids: Optional[set] = None) -> set:
+    """Return Gateway list IDs referenced by policies outside the excluded policy IDs."""
+    excluded = excluded_policy_ids or set()
+    referenced = set()
+    for rule in rules:
+        if rule.get('id') in excluded:
+            continue
+        traffic = rule.get('traffic') or ''
+        referenced.update(re.findall(r'\$([0-9a-fA-F-]{32,36})', traffic))
+    return referenced
+
+
+def policy_health_issues(
+    rule: Dict, filter_name: str, list_ids: List[str], expected_precedence: Optional[int]
+) -> List[str]:
+    """Return configuration drift that must be repaired before an update can be skipped."""
+    issues = []
+    if rule.get('action') != 'block':
+        issues.append("action is not block")
+    if rule.get('enabled') is not True:
+        issues.append("policy is disabled")
+    if rule.get('filters') != ['dns']:
+        issues.append("policy is not DNS-only")
+    traffic = rule.get('traffic', '')
+    if not traffic:
+        issues.append("traffic expression is empty")
+    expected_refs = {str(value) for value in list_ids if value}
+    found_refs = set(re.findall(r'\$([0-9a-fA-F-]{36})', traffic))
+    if expected_refs != found_refs:
+        issues.append("policy list references do not match updater-owned lists")
+    if expected_precedence is not None and rule.get('precedence') != expected_precedence:
+        issues.append("policy precedence differs from configuration")
+    return issues
+
+
+def validate_blocklist_size(
+    target_domains: set,
+    previous_domain_count: int,
+    minimum_domain_count: Optional[int] = None,
+    max_shrink_percent: Optional[float] = None,
+    allow_large_shrink: Optional[bool] = None
+) -> None:
+    """Reject empty, unexpectedly small, or sharply reduced blocklist sources."""
+    minimum = MIN_DOMAIN_COUNT if minimum_domain_count is None else minimum_domain_count
+    shrink_limit = MAX_DOMAIN_SHRINK_PERCENT if max_shrink_percent is None else max_shrink_percent
+    allow_shrink = ALLOW_LARGE_SHRINK if allow_large_shrink is None else allow_large_shrink
+    if not target_domains:
+        raise ValueError("Blocklist contains zero valid domains; refusing to modify Gateway.")
+    if len(target_domains) < minimum:
+        raise ValueError(
+            f"Blocklist has only {len(target_domains):,} domains; minimum is {minimum:,}."
+        )
+    if previous_domain_count and not allow_shrink:
+        drop_percent = 100 * (previous_domain_count - len(target_domains)) / previous_domain_count
+        if drop_percent > shrink_limit:
+            raise ValueError(
+                f"Blocklist shrank by {drop_percent:.1f}% "
+                f"({previous_domain_count:,} to {len(target_domains):,}); "
+                f"limit is {shrink_limit:.1f}%. Set ALLOW_LARGE_SHRINK=true "
+                "for one intentional large reduction."
+            )
+
+
+def estimate_final_list_count(
+    account_list_count: int, empty_managed_lists: int, new_lists_required: int
+) -> int:
+    """Estimate total Gateway lists after empty updater lists are removed."""
+    return account_list_count - empty_managed_lists + new_lists_required
 
 def chunker(seq: List[str], size: int):
     """Split a sequence into chunks of specified size."""
@@ -283,9 +414,12 @@ def get_all_paginated(endpoint: str, per_page: int = 100) -> List[Dict]:
             all_items.extend(items)
             
             result_info = data.get('result_info') or {}
-            total_count = result_info.get('total_count', 0)
-            
-            if page * result_info.get('per_page', per_page) >= total_count or not items:
+            total_count = result_info.get('total_count')
+            actual_per_page = result_info.get('per_page', per_page)
+
+            if not items or (
+                total_count is not None and page * actual_per_page >= total_count
+            ):
                 break
             
             page += 1
@@ -299,51 +433,45 @@ def get_all_paginated(endpoint: str, per_page: int = 100) -> List[Dict]:
         raise
 
 # Async API functions
-async def async_api_request(session: aiohttp.ClientSession, method: str, url: str, 
-                           data: Optional[Dict] = None) -> Dict:
-    """Make async API request with retry logic."""
+async def async_api_request(session: aiohttp.ClientSession, method: str, url: str,
+                            data: Optional[Dict] = None) -> Dict:
+    """Make an async Cloudflare API request with bounded retries."""
     for attempt in range(1, MAX_RETRIES + 1):
         try:
             kwargs = {"timeout": aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)}
-            if data:
+            if data is not None:
                 kwargs["json"] = data
-            
             async with getattr(session, method.lower())(url, **kwargs) as response:
                 if response.status == 429:
-                    retry_after = int(response.headers.get('Retry-After', BACKOFF_FACTOR * (2 ** (attempt - 1))))
-                    logger.warning(f"⚠️ Rate limited (429). Waiting {retry_after}s...")
-                    await asyncio.sleep(retry_after)
+                    delay = int(response.headers.get('Retry-After', BACKOFF_FACTOR * (2 ** (attempt - 1))))
+                    logger.warning("⚠️ Rate limited (429). Waiting %ss...", delay)
+                    await asyncio.sleep(delay)
                     continue
-                
                 if response.status >= 500 and attempt < MAX_RETRIES:
-                    sleep_time = BACKOFF_FACTOR * (2 ** (attempt - 1))
-                    logger.warning(f"⚠️ Server error {response.status}. Retry {attempt}/{MAX_RETRIES}...")
-                    await asyncio.sleep(sleep_time)
+                    delay = BACKOFF_FACTOR * (2 ** (attempt - 1))
+                    logger.warning("⚠️ Server error %s. Retry %s/%s...", response.status, attempt, MAX_RETRIES)
+                    await asyncio.sleep(delay)
                     continue
-                
-                # Retry on 400 for mutating requests (PATCH/POST/PUT) — can be transient conflicts
-                # But skip retry if the error is semantic (e.g. "not found in list") — retrying won't help
+                body = await response.json(content_type=None)
                 if response.status == 400 and method.upper() in ('PATCH', 'POST', 'PUT') and attempt < MAX_RETRIES:
-                    result_body = await response.json()
-                    errors = result_body.get('errors', [])
-                    if any('not found in list' in e.get('message', '') for e in errors):
-                        return {'status': response.status, 'data': result_body}
-                    sleep_time = BACKOFF_FACTOR * (2 ** (attempt - 1))
-                    logger.warning(f"⚠️ Bad request (400) on {method}. Retry {attempt}/{MAX_RETRIES} in {sleep_time}s...")
-                    await asyncio.sleep(sleep_time)
+                    errors = body.get('errors', []) if isinstance(body, dict) else []
+                    if any('not found in list' in e.get('message', '').lower() for e in errors):
+                        return {'status': response.status, 'data': body}
+                    delay = BACKOFF_FACTOR * (2 ** (attempt - 1))
+                    logger.warning("⚠️ Bad request (400) on %s. Retry %s/%s...", method, attempt, MAX_RETRIES)
+                    await asyncio.sleep(delay)
                     continue
-                
-                result = await response.json()
-                return {'status': response.status, 'data': result}
-                
-        except Exception as e:
+                if not isinstance(body, dict):
+                    raise RuntimeError(f"Cloudflare returned invalid response for {method} {url}.")
+                return {'status': response.status, 'data': body}
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
             if attempt < MAX_RETRIES:
-                sleep_time = BACKOFF_FACTOR * (2 ** (attempt - 1))
-                await asyncio.sleep(sleep_time)
+                delay = BACKOFF_FACTOR * (2 ** (attempt - 1))
+                logger.warning("⚠️ Request error: %s. Retry %s/%s...", e, attempt, MAX_RETRIES)
+                await asyncio.sleep(delay)
             else:
-                raise Exception(f"All retries exhausted for {method} {url}: {e}")
-    
-    raise Exception(f"Unexpected error in async_api_request for {method} {url}")
+                raise RuntimeError(f"All retries exhausted for {method} {url}: {e}") from e
+    raise RuntimeError(f"Unexpected error in async_api_request for {method} {url}")
 
 async def async_delete_list(session: aiohttp.ClientSession, semaphore: asyncio.Semaphore,
                             list_id: str, list_name: str) -> bool:
@@ -353,7 +481,7 @@ async def async_delete_list(session: aiohttp.ClientSession, semaphore: asyncio.S
             url = f"{base_url}/lists/{list_id}"
             result = await async_api_request(session, 'DELETE', url)
             
-            if result['status'] == 200:
+            if result['status'] == 200 and result.get('data', {}).get('success') is True:
                 logger.info(f"  🧹 Deleted list: {list_name}")
                 await asyncio.sleep(API_DELAY)
                 return True
@@ -373,14 +501,18 @@ async def async_create_list(session: aiohttp.ClientSession, semaphore: asyncio.S
             data_payload = {
                 "name": list_name,
                 "type": "DOMAIN",
-                "description": f"{filter_name} Chunk {chunk_num}/{total_chunks}",
+                "description": f"{MANAGED_BY}; {filter_name} Chunk {chunk_num}/{total_chunks}",
                 "items": [{"value": domain} for domain in domains]
             }
             
             url = f"{base_url}/lists"
             result = await async_api_request(session, 'POST', url, data_payload)
             
-            if result['status'] == 200 and result['data'].get('success'):
+            if (
+                result['status'] == 200
+                and result['data'].get('success') is True
+                and result['data'].get('result', {}).get('id')
+            ):
                 list_id = result['data']['result']['id']
                 logger.info(f"  🛠️ Created list {chunk_num}/{total_chunks}: {list_name}")
                 await asyncio.sleep(API_DELAY)
@@ -427,32 +559,30 @@ async def async_create_lists_batch(chunks: List[List[str]], filter_name: str,
     return [list_id for list_id in results if list_id is not None]
 
 async def async_get_list_items(session: aiohttp.ClientSession, list_id: str) -> List[str]:
-    """Fetch all items from a list."""
+    """Fetch every item page; never return partial data as a complete list."""
     all_items = []
     page = 1
-    per_page = 1000  # Max per page for this endpoint can be higher
-    
+    per_page = 1000
     while True:
         url = f"{base_url}/lists/{list_id}/items?per_page={per_page}&page={page}"
         result = await async_api_request(session, 'GET', url)
-        
-        if result['status'] != 200:
-            logger.warning(f"⚠️ Failed to get items for list {list_id}: {result['status']}")
-            break
-            
-        data = result['data']
+        data = result.get('data', {})
+        if result.get('status') != 200 or data.get('success') is not True:
+            raise RuntimeError(
+                f"Failed to fetch list {list_id} page {page}: "
+                f"HTTP {result.get('status')} {data.get('errors', [])}"
+            )
         items = data.get('result') or []
-        all_items.extend(item['value'] for item in items)
-        
-        result_info = data.get('result_info') or {}
-        total_count = result_info.get('total_count', 0)
-        
-        if page * per_page >= total_count or not items:
+        all_items.extend(
+            item['value'] for item in items
+            if isinstance(item, dict) and item.get('value')
+        )
+        info = data.get('result_info') or {}
+        total = info.get('total_count')
+        if not items or (total is not None and page * per_page >= total):
             break
-            
         page += 1
         await asyncio.sleep(API_DELAY)
-        
     return all_items
 
 async def async_patch_list(session: aiohttp.ClientSession, semaphore: asyncio.Semaphore,
@@ -472,19 +602,13 @@ async def async_patch_list(session: aiohttp.ClientSession, semaphore: asyncio.Se
             url = f"{base_url}/lists/{list_id}"
             result = await async_api_request(session, 'PATCH', url, payload)
             
-            if result['status'] == 200:
+            if result['status'] == 200 and result.get('data', {}).get('success') is True:
                 logger.info(f"  ♻️ Patched {list_name}: -{len(remove)} / +{len(append)}")
                 await asyncio.sleep(API_DELAY)
                 return True
             elif result['status'] == 400:
                 err_data = result.get('data', {})
-                errors = err_data.get('errors', [])
-                # If every error is just "item not found", the desired state is already achieved
-                if errors and all('not found in list' in e.get('message', '') for e in errors):
-                    logger.info(f"  ✅ {list_name}: items already removed (skipped as no-op)")
-                    await asyncio.sleep(API_DELAY)
-                    return True
-                logger.warning(f"  ⚠️ Failed to patch {list_name}: {result['status']} - {err_data}")
+                logger.warning(f"  ⚠️ Patch rejected for {list_name}: {result['status']} - {err_data}")
                 return False
             else:
                 err_detail = result.get('data', {})
@@ -494,75 +618,90 @@ async def async_patch_list(session: aiohttp.ClientSession, semaphore: asyncio.Se
             logger.error(f"  🚫 Error patching {list_name}: {e}")
             return False
 
-async def async_update_policy(session: aiohttp.ClientSession, policy_id: str, 
-                             policy_data: Dict) -> bool:
-    """Update an existing policy."""
+async def async_update_policy(session: aiohttp.ClientSession, policy_id: str,
+                              policy_data: Dict) -> bool:
+    """Update an existing policy and verify the returned Cloudflare state."""
     try:
-        url = f"{base_url}/rules/{policy_id}"
-        result = await async_api_request(session, 'PUT', url, policy_data)
-        
-        if result['status'] == 200:
-            logger.info(f"🏆 Updated policy: {policy_data['name']}")
+        result = await async_api_request(session, 'PUT', f"{base_url}/rules/{policy_id}", policy_data)
+        data = result.get('data', {})
+        if (
+            result.get('status') == 200
+            and data.get('success') is True
+            and policy_response_matches(data.get('result'), policy_data)
+        ):
+            logger.info(f"🏆 Updated and verified policy: {policy_data['name']}")
             return True
-        else:
-            logger.error(f"🚫 Failed to update policy {policy_data['name']}: {result}")
-            return False
+        logger.error(
+            "🚫 Policy update not verified for %s: HTTP %s; %s",
+            policy_data.get('name'), result.get('status'), data.get('errors', [])
+        )
+        return False
     except Exception as e:
         logger.error(f"🚫 Error updating policy {policy_data['name']}: {e}")
         return False
 
-def update_policy_for_filter(filter_config: Dict, final_list_ids: List[str], 
+def policy_response_matches(actual: Optional[Dict], expected: Dict) -> bool:
+    """Verify the key fields returned by Cloudflare after a policy write."""
+    if not isinstance(actual, dict):
+        return False
+    if actual.get('name') != expected.get('name'):
+        return False
+    if actual.get('action') != 'block' or actual.get('enabled') is not True:
+        return False
+    if actual.get('filters') != ['dns']:
+        return False
+    if actual.get('precedence') != expected.get('precedence'):
+        return False
+    expected_refs = set(re.findall(r'\$([0-9a-fA-F-]{36})', expected.get('traffic', '')))
+    returned_refs = set(re.findall(r'\$([0-9a-fA-F-]{36})', actual.get('traffic', '')))
+    return bool(expected_refs) and expected_refs == returned_refs
+
+
+def update_policy_for_filter(filter_config: Dict, final_list_ids: List[str],
                              target_domain_count: int, cached_rules: List[Dict],
                              version: Optional[str] = None) -> bool:
-    """Update or create the policy for a filter with version info in description"""
+    """Update only the policy owned by this updater."""
     filter_name = filter_config["name"]
-    policy_name = filter_name
-
     if not final_list_ids:
-        logger.warning(f"⚠️ Total list count is 0! Skipping policy update.")
+        logger.error("⚠️ Refusing to create a policy with zero managed lists.")
         return False
-
-    # Build traffic expression
     expression = " or ".join([f"any(dns.domains[*] in ${lid})" for lid in final_list_ids])
     priority = filter_config.get('priority', 99)
-    
-    # Build description with version info
     description = build_description_with_version(
-        filter_name, 
-        len(final_list_ids), 
-        target_domain_count, 
-        version
+        filter_name, len(final_list_ids), target_domain_count, version
     )
-    
-    policy_payload = {
+    payload = {
         "action": "block",
         "description": description,
         "enabled": True,
         "filters": ["dns"],
-        "name": policy_name,
+        "name": filter_name,
         "precedence": priority,
         "traffic": expression
     }
 
-    # Check if policy exists to determine POST or PUT
-    existing_policy = next((rule for rule in cached_rules if rule['name'] == policy_name), None)
-    
-    if existing_policy:
-        logger.info(f"✍️ Updating existing policy '{policy_name}'...")
+    existing = next((item for item in cached_rules if item.get('name') == filter_name), None)
+    if existing and not is_managed_policy(existing, filter_name):
+        raise RuntimeError(
+            f"Policy name collision: '{filter_name}' exists but is not owned by {MANAGED_BY}."
+        )
+    if existing:
         async def run_update():
-             # Create a new session for this operation
-            async with aiohttp.ClientSession(headers=headers) as session:
-                return await async_update_policy(session, existing_policy['id'], policy_payload)
+            async with aiohttp.ClientSession(headers=headers) as client:
+                return await async_update_policy(client, existing['id'], payload)
         return asyncio.run(run_update())
-    else:
-        logger.info(f"✍️ Creating new policy '{policy_name}'...")
-        # Fallback to sync request for creation as we didn't make an async helper for simple POST rule
-        try:
-            response = api_request('POST', f"{base_url}/rules", policy_payload)
-            check_api_response(response, f"creating policy {policy_name}")
+
+    try:
+        response = api_request('POST', f"{base_url}/rules", payload)
+        data = check_api_response(response, f"creating policy {filter_name}")
+        if policy_response_matches(data.get('result'), payload):
+            logger.info("✅ Created and verified policy %s", filter_name)
             return True
-        except:
-            return False
+        logger.error("🚫 Created policy response did not match expected state.")
+        return False
+    except Exception as e:
+        logger.error("🚫 Failed to create policy %s: %s", filter_name, e)
+        return False
 
 def process_filter_async(filter_config: Dict, cached_lists: List[Dict], 
                         cached_rules: List[Dict]) -> Dict:
@@ -598,31 +737,28 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     if not fetched:
         return {'success': False, 'filter': filter_name}
 
-    # Parse domains from source and extract version
-    lines = content.splitlines()
-    target_domains = set()
-    current_version = None
-    
-    for line in lines:
-        line = line.strip()
-        
-        # Extract version from header
-        if line.startswith('# Version:') and not current_version:
-            current_version = line.replace('# Version:', '').strip()
-            logger.info(f"🚿 Extracted version from blocklist: {current_version}")
-        
-        # Parse domains
-        if line and not line.startswith('#') and is_valid_domain(line):
-            target_domains.add(line)
+    # Parse and normalize domains from the source.
+    target_domains, current_version = parse_blocklist(content)
+    if current_version:
+        logger.info(f"🚿 Extracted version from blocklist: {current_version}")
 
     logger.info(f"🎯 Target domains: {len(target_domains):,}")
 
-    if not target_domains and not Fresh_Start: # Safety check, unless forced
-        logger.warning(f"🚫 No domains found in source! Aborting to prevent emptying lists.")
+    if not target_domains:
+        logger.error("🚫 Source contains no valid domains. Refusing to modify Gateway.")
         return {'success': False, 'filter': filter_name}
 
     # Identify existing lists for this filter
-    existing_lists = [lst for lst in cached_lists if lst['name'].startswith(list_prefix)]
+    matching_prefix_lists = [
+        item for item in cached_lists if item.get('name', '').startswith(list_prefix)
+    ]
+    existing_lists = [item for item in matching_prefix_lists if is_managed_list(item, filter_name)]
+    unmanaged_collisions = [item for item in matching_prefix_lists if not is_managed_list(item, filter_name)]
+    if unmanaged_collisions:
+        logger.warning(
+            "⚠️ Leaving same-prefix lists without an updater ownership description untouched: %s",
+            ", ".join(item.get('name', '<unnamed>') for item in unmanaged_collisions)
+        )
     # Sort by chunk number
     try:
         existing_lists.sort(key=lambda x: int(x['name'].replace(list_prefix, '')) if x['name'].replace(list_prefix, '').isdigit() else 999999)
@@ -631,56 +767,10 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
         
     logger.info(f"ℹ️ Found {len(existing_lists)} existing lists for {filter_name}")
 
-    # Process Lists (Diff vs Full Cleanup)
+    # FRESH_START is now a forced, non-destructive diff refresh. The existing policy
+    # stays active until the replacement list references are verified.
     if Fresh_Start:
-        logger.info(f"‼ FULL CLEANUP MODE: Deleting everything first for {filter_name}")
-
-        # Delete Policy if exists
-        # We need to delete the policy first so we can delete the lists it uses
-        existing_policy = next((rule for rule in cached_rules if rule['name'] == policy_name), None)
-        if existing_policy:
-            logger.info(f"Deleting policy '{policy_name}'...")
-            try:
-                # Sync request is fine here for single operation
-                response = api_request('DELETE', f"{base_url}/rules/{existing_policy['id']}")
-                check_api_response(response, f"deleting policy {policy_name}")
-                # Remove from cached_rules so helper knows to create new later
-                cached_rules = [r for r in cached_rules if r['id'] != existing_policy['id']]
-            except Exception as e:
-                logger.error(f"🚫 Failed to delete policy {policy_name}: {e}")
-                # We attempt to continue, but if policy deletion failed, list deletion might fail too (in use)
-
-        # Delete ALL existing lists
-        if existing_lists:
-            logger.info(f"Deleting {len(existing_lists)} old lists...")
-            asyncio.run(async_delete_lists_batch(existing_lists))
-
-        # Create New Lists
-        domain_list = list(target_domains)
-        chunks = list(chunker(domain_list, CHUNK_SIZE))
-        
-        async def create_all_new_chunks_cleanup():
-            semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
-            async with aiohttp.ClientSession(headers=headers) as session:
-                tasks = []
-                for i, chunk in enumerate(chunks):
-                    # In destructive mode, we can start from 1 cleanly
-                    chunk_num = i + 1
-                    list_name = f"{list_prefix}{chunk_num}"
-                    tasks.append(async_create_list(session, semaphore, list_name, 
-                                                 filter_name, chunk_num, len(chunks), chunk))
-                return await asyncio.gather(*tasks)
-
-        created_ids = asyncio.run(create_all_new_chunks_cleanup())
-        new_list_ids = [lid for lid in created_ids if lid]
-        
-        # Create Policy
-        policy_success = update_policy_for_filter(filter_config, new_list_ids, len(target_domains), cached_rules, current_version)
-
-        if not policy_success:
-            return {'success': False, 'filter': filter_name}
-
-        return {'success': True, 'filter': filter_name, 'domains': len(target_domains), 'lists': len(new_list_ids)}
+        logger.warning("FRESH_START is non-destructive; using diff synchronization.")
 
     # Fetch current Cloudflare content (ASYNC)
     remote_domain_to_list_map = {} # domain -> list_id
@@ -704,6 +794,8 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     if existing_lists:
         logger.info("📡 Fetching current list contents from Cloudflare...")
         asyncio.run(fetch_all_current_content())
+
+    validate_blocklist_size(target_domains, len(remote_domain_to_list_map))
 
     # Calculate Diff
     current_remote_domains = set(remote_domain_to_list_map.keys())
@@ -789,16 +881,77 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
             patches[list_id]['append'] = chunk_add
             list_capacities[list_id] += len(chunk_add)
 
-    # Execute patches
-    async def execute_patches():
+    # Capacity preflight before the first mutation.
+    chunks_to_create = list(chunker(to_add, CHUNK_SIZE))
+    empty_managed_count = sum(
+        1 for item in existing_lists if list_capacities.get(item['id'], 0) == 0
+    )
+    projected_list_count = estimate_final_list_count(
+        len(cached_lists), empty_managed_count, len(chunks_to_create)
+    )
+    # New lists are created before obsolete empty lists are removed, so guard
+    # the temporary peak rather than only the final projected count.
+    temporary_list_count = len(cached_lists) + len(chunks_to_create)
+    if temporary_list_count > MAX_GATEWAY_LISTS and temporary_list_count > len(cached_lists):
+        raise RuntimeError(
+            f"Update may temporarily need {temporary_list_count} Gateway lists "
+            f"(after cleanup: {projected_list_count}), above MAX_GATEWAY_LISTS="
+            f"{MAX_GATEWAY_LISTS}; no list changes were started."
+        )
+    if temporary_list_count >= MAX_LISTS_WARNING:
+        logger.warning(
+            "⚠️ Peak Gateway list usage may reach %s/%s before cleanup "
+            "(projected after cleanup: %s).",
+            temporary_list_count, MAX_GATEWAY_LISTS, projected_list_count
+        )
+
+    # Track successful list mutations so a failed batch can be compensated.
+    successfully_patched = []
+
+    async def rollback_patches(list_ids: List[str]) -> List[str]:
+        if not list_ids:
+            return []
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         async with aiohttp.ClientSession(headers=headers) as session:
             tasks = []
+            for list_id in list_ids:
+                patch_data = patches[list_id]
+                list_name = next(
+                    (item['name'] for item in existing_lists if item['id'] == list_id), list_id
+                )
+                tasks.append(async_patch_list(
+                    session, semaphore, list_id, f"rollback {list_name}",
+                    patch_data['append'], patch_data['remove']
+                ))
+            results = await asyncio.gather(*tasks)
+        return [list_id for list_id, ok in zip(list_ids, results) if not ok]
+
+    async def execute_patches():
+        semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
+        patch_ids = list(patches.keys())
+        async with aiohttp.ClientSession(headers=headers) as session:
+            tasks = []
             for list_id, patch_data in patches.items():
-                list_name = next((l['name'] for l in existing_lists if l['id'] == list_id), list_id)
-                tasks.append(async_patch_list(session, semaphore, list_id, list_name, 
-                                            patch_data['remove'], patch_data['append']))
-            await asyncio.gather(*tasks)
+                list_name = next(
+                    (item['name'] for item in existing_lists if item['id'] == list_id), list_id
+                )
+                tasks.append(async_patch_list(
+                    session, semaphore, list_id, list_name,
+                    patch_data['remove'], patch_data['append']
+                ))
+            results = await asyncio.gather(*tasks)
+        successful_ids = [list_id for list_id, ok in zip(patch_ids, results) if ok]
+        failed_names = [
+            next((item['name'] for item in existing_lists if item['id'] == list_id), list_id)
+            for list_id, ok in zip(patch_ids, results) if not ok
+        ]
+        if failed_names:
+            rollback_failures = await rollback_patches(successful_ids)
+            details = "List patch failures: " + ", ".join(failed_names)
+            if rollback_failures:
+                details += "; rollback failed for list IDs: " + ", ".join(rollback_failures)
+            raise RuntimeError(details + "; policy was not advanced.")
+        successfully_patched.extend(successful_ids)
 
     if patches:
         logger.info(f"⚡ Executing {len(patches)} patches...")
@@ -810,8 +963,8 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     new_list_ids = []
     if to_add:
         logger.info(f"Creating new lists for {len(to_add)} remaining domains...")
-        chunks = list(chunker(to_add, CHUNK_SIZE))
-        
+        chunks = chunks_to_create
+
         # Determine next chunk number
         current_max_chunk = 0
         for lst in existing_lists:
@@ -838,16 +991,42 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
 
         created_ids = asyncio.run(create_new_chunks())
         new_list_ids = [lid for lid in created_ids if lid]
+        if len(new_list_ids) != len(chunks):
+            rollback_failures = asyncio.run(rollback_patches(successfully_patched))
+            if rollback_failures:
+                logger.error(
+                    "🚫 Rollback incomplete for existing lists: %s",
+                    ", ".join(rollback_failures)
+                )
+            if new_list_ids:
+                cleanup_candidates = [
+                    {'id': list_id, 'name': f"{list_prefix}partial-{index + 1}"}
+                    for index, list_id in enumerate(new_list_ids)
+                ]
+                removed = asyncio.run(async_delete_lists_batch(cleanup_candidates))
+                logger.warning("⚠️ Removed %s partial lists after an incomplete create batch.", removed)
+            raise RuntimeError(
+                f"Only {len(new_list_ids)}/{len(chunks)} new lists were created; policy was not updated."
+            )
 
-    # Identify empty lists and prepare final list IDs
-    # If patches caused a list to become empty (and no appends filled it), we should delete it
-    # Check capacities
+    # Identify empty lists and prepare final list IDs. Never delete a list referenced
+    # by another Gateway policy, even if the list was originally created by this updater.
     lists_to_delete = []
     final_list_ids = []
-    
+    other_policy_refs = referenced_list_ids(cached_rules, excluded_policy_ids={
+        rule.get('id') for rule in cached_rules if rule.get('name') == policy_name
+    })
+
     for lst in existing_lists:
         if list_capacities.get(lst['id'], 0) == 0:
-            lists_to_delete.append(lst)
+            if lst['id'] in other_policy_refs:
+                logger.warning(
+                    "⚠️ Keeping empty managed list %s because another Gateway policy references it.",
+                    lst.get('name', lst['id'])
+                )
+                final_list_ids.append(lst['id'])
+            else:
+                lists_to_delete.append(lst)
         else:
             final_list_ids.append(lst['id'])
     
@@ -857,32 +1036,46 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     policy_success = update_policy_for_filter(filter_config, final_list_ids, len(target_domains), cached_rules, current_version)
     
     # Now delete empty lists after policy no longer references them
-    if lists_to_delete:
-        logger.info(f"Deleting {len(lists_to_delete)} empty lists...")
-        asyncio.run(async_delete_lists_batch(lists_to_delete))
-
     if not policy_success:
         return {'success': False, 'filter': filter_name}
 
-    return {'success': True, 'filter': filter_name, 'domains': len(target_domains), 'lists': len(final_list_ids)}
+    if lists_to_delete:
+        logger.info(f"Deleting {len(lists_to_delete)} empty lists after policy verification...")
+        deleted_count = asyncio.run(async_delete_lists_batch(lists_to_delete))
+        if deleted_count != len(lists_to_delete):
+            raise RuntimeError(
+                f"Policy was updated but only {deleted_count}/{len(lists_to_delete)} "
+                "empty lists were removed; the next run can retry cleanup."
+            )
+
+    return {
+        'success': True,
+        'filter': filter_name,
+        'domains': len(target_domains),
+        'lists': len(final_list_ids),
+        'lists_created': len(new_list_ids)
+    }
 
 
 
 # Execution
 if __name__ == "__main__":
     logger.info("🎬 Starting Cloudflare Gateway Adblock Update...\n")
-    logger.info(f"🆕 Fresh start: {'YES' if Fresh_Start else 'NO'}")
+    logger.info(f"🆕 Forced refresh (non-destructive): {'YES' if Fresh_Start else 'NO'}")
     logger.info(f"🧬 Check versions: {'ENABLED' if CHECK_VERSIONS else 'DISABLED'}")
-    logger.info(f"🏎️ Max concurrent requests: {MAX_CONCURRENT_REQUESTS}\n")
+    logger.info(f"🏎️ Max concurrent requests: {MAX_CONCURRENT_REQUESTS}")
+    logger.info(f"🧩 List ceiling: {MAX_GATEWAY_LISTS}; warning threshold: {MAX_LISTS_WARNING}\n")
 
     # Cache current rules for version checking from policy descriptions
-    logger.info("📡 Fetching current policies to check versions...")
+    ensure_credentials()
+    logger.info("📡 Fetching policies and lists for version and health checks...")
     try:
         cached_rules_early = get_all_paginated(f"{base_url}/rules")
-        logger.info(f"📋 Fetched {len(cached_rules_early)} rules")
+        cached_lists_early = get_all_paginated(f"{base_url}/lists")
+        logger.info("📋 Fetched %s policies and %s lists", len(cached_rules_early), len(cached_lists_early))
     except Exception as e:
-        logger.warning(f"⚠️ Could not fetch rules: {e}. Continuing without version checking...")
-        cached_rules_early = []
+        logger.error("🚫 Could not verify Gateway state; refusing to continue: %s", e)
+        sys.exit(1)
 
     # Load versions from policy descriptions
     cached_versions = load_versions_from_policies(cached_rules_early)
@@ -897,7 +1090,9 @@ if __name__ == "__main__":
     logger.info("🔍 Checking blocklist versions...\n")
     for bl in blocklists:
         filter_name = bl['name']
-        should_update, current_version, reason = should_update_filter(bl, cached_rules_early)
+        should_update, current_version, reason = should_update_filter(
+            bl, cached_rules_early, cached_lists_early
+        )
         
         if should_update:
             logger.info(f"✅ {filter_name}: WILL UPDATE ({reason})")
@@ -944,7 +1139,7 @@ if __name__ == "__main__":
             if result['success']:
                 stats["filters_processed"] += 1
                 stats["total_domains"] += result.get('domains', 0)
-                stats["lists_created"] += result.get('lists', 0)
+                stats["lists_created"] += result.get('lists_created', 0)
                 stats["policies_created"] += 1
                 
                 logger.info(f"🏁 Filter completed in {filter_elapsed:.1f}s")
@@ -970,7 +1165,7 @@ if __name__ == "__main__":
     logger.info(f"⬆️ Filters updated: {stats['filters_processed']}/{len(filters_to_update)}")
     logger.info(f"⏭️ Filters skipped: {len(blocklists) - len(filters_to_update)}")
     logger.info(f"🌐 Total domains: {stats['total_domains']:,}")
-    logger.info(f"🧩 Lists created: {stats['lists_created']}")
+    logger.info(f"🧩 New lists created: {stats['lists_created']}")
     logger.info(f"🏛️ Policies created: {stats['policies_created']}")
     logger.info(f"🗃️ Total lists in account: {len(cached_lists)}")
     logger.info(f"\n⏱️  Total script execution time: {script_elapsed:.1f}s")

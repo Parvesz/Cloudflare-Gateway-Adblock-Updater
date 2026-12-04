@@ -2,15 +2,20 @@ name: Cloudflare Gateway Adblock Updater
 
 on:
   schedule:
-    - cron: '0 */3 * * *'  # Runs every 3 hours
-  workflow_dispatch:     # Allows manual runs
+    - cron: '0 */3 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: cloudflare-gateway-resource-writes
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   update:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -24,14 +29,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-requests-aiohttp
+          key: ${{ runner.os }}-pip-requests-aiohttp-v2
           restore-keys: |
             ${{ runner.os }}-pip-
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install requests aiohttp
+          python -m pip install -r requirements.txt
 
       - name: Run update script
         env:
@@ -39,4 +44,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CHECK_VERSIONS: 'true'
           FRESH_START: 'false'
-        run: python update_gateway.py
+          MAX_GATEWAY_LISTS: '300'
+          MAX_LISTS_WARNING: '270'
+          MIN_DOMAIN_COUNT: '100000'
+          MAX_DOMAIN_SHRINK_PERCENT: '50'
+        run: python -u update_gateway.py

@@ -2,97 +2,119 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-The Python script in this repository automates updating your Cloudflare Zero Trust Gateway policy with the highly recommended and effective [Hagezi](https://github.com/hagezi/dns-blocklists) Multi Pro++ DNS filter list.
+This project updates a **Cloudflare Zero Trust Gateway DNS policy** using the [HaGeZi Pro++ only-domains blocklist](https://github.com/hagezi/dns-blocklists). It uses Cloudflare's built-in Gateway DNS policies and lists. It does not install a separate resolver, proxy, browser extension, or third-party DNS filtering service.
 
-- If you prefer JavaScript, then a Node.js version of this script is also available at: [Cloudflare ZeroTrust Adblock Updater](https://github.com/SeriousHoax/Cloudflare-ZeroTrust-Adblock-Updater)
+## How it fits your Cloudflare setup
+
+The updater owns only:
+- The exact DNS policy named **Hagezi Pro++**.
+- Lists named with the `Hagezi_Pro++_List_` prefix and a matching updater/legacy ownership description.
+
+It does not modify your other native Cloudflare policies or custom lists. In particular, the separate policies visible in your dashboard—**Block - Ads and Trackers**, **Russian**, **ya.ru**, **Block - Security Threats**, **Block - New Domains**, **Block - Anonymizer**, and **Block - Gambling**—are independent and are not managed by this script.
+
+Cloudflare evaluates policies within a DNS policy builder by ascending precedence and stops at the first matching policy. Keep narrow exceptions and allow rules ahead of broad block rules. This updater retains its configured precedence (currently `10000`) and does not reorder other rules. Check your dashboard ordering after changing policy precedence.
 
 ## Features
 
-- **Automated DNS filter updates**
+- HaGeZi Pro++ source with fallback mirrors.
+- Lowercase normalization and domain deduplication.
+- 1,000-domain list chunks.
+- Diff-based list synchronization rather than full rebuilds.
+- Complete pagination checks when reading existing lists.
+- Cloudflare API success checks for list and policy writes.
+- Policy drift checks for enabled state, action, DNS filter, precedence, and list references.
+- Empty/small/truncated-source protection.
+- Projected list-capacity guard before resource writes.
+- Best-effort rollback of successfully patched lists when another patch in the same batch fails.
+- Serialized GitHub Actions resource writes.
+- Safe, dry-run-first generic list-prefix deletion that skips lists still referenced by Gateway policies.
+- Offline unit tests.
 
-  Automatically downloads and updates the Hagezi Multi Pro++ DNS blocklist in Cloudflare Zero Trust Gateway.
+## Cloudflare account limits
 
-- **Cloudflare free-plan aware list handling**
+Cloudflare's published account limits currently list **100 Gateway lists** and **1,000 entries per list for Standard accounts**; Enterprise accounts have a higher per-list entry allowance. Your existing updater has already reported 246 lists, so your account is evidently operating with a higher allowance, legacy quota, or account-specific entitlement. Do not assume the published default and do not lower your current ceiling without checking the actual quota in your Cloudflare dashboard or with Cloudflare support.
 
-  Splits large blocklists into 1,000-domain chunks to stay within Cloudflare’s free-tier limit of 300 lists (up to 300K domains total).
+The workflow currently sets:
+- `MAX_GATEWAY_LISTS=300`: maximum temporary total during an update.
+- `MAX_LISTS_WARNING=270`: warning threshold.
+- `MIN_DOMAIN_COUNT=100000`: reject unexpectedly small source files.
+- `MAX_DOMAIN_SHRINK_PERCENT=50`: reject a reduction of over 50% against the current managed domain count.
 
-- **Zero-Downtime with smart synchronization of existing lists**
+These are script-side safeguards. They do not increase Cloudflare quotas. Change them only to match your actual account allowance and source behavior.
 
-  Detects and synchronizes existing Gateway lists and policies with the updated filters, ensuring outdated domains are removed and new ones are added without unnecessary recreation.
+## Setup
 
-- **Fast async API operations**
+1. Fork this repository.
+2. Create a Cloudflare API token with Account / Zero Trust / Read and Edit permissions.
+3. Add these GitHub Actions repository secrets:
+   - `CLOUDFLARE_API_TOKEN`
+   - `CLOUDFLARE_ACCOUNT_ID`
+4. Review `.github/workflows/update-gateway.yml` and set the list/domain limits for your account.
+5. Run **Cloudflare Gateway Adblock Updater** manually and inspect the workflow log.
 
-  Uses async, parallel requests to update Cloudflare Gateway lists efficiently, significantly reducing execution time while respecting Cloudflare API rate limits.
+Never commit Cloudflare tokens or account secrets.
 
-- **Automatic policy creation and updates**
+## Optional environment variables
 
-  Creates the required Gateway policy if it does not exist and keeps it updated to reference the correct blocklists.
+| Variable | Default | Purpose |
+|---|---:|---|
+| `MAX_GATEWAY_LISTS` | `300` | Maximum temporary total Gateway lists |
+| `MAX_LISTS_WARNING` | `270` | Warning threshold |
+| `MIN_DOMAIN_COUNT` | `100000` | Minimum valid source domains |
+| `MAX_DOMAIN_SHRINK_PERCENT` | `50` | Maximum allowed reduction against current managed domains |
+| `ALLOW_LARGE_SHRINK` | `false` | Explicit one-run override for a reviewed intentional reduction |
+| `MAX_CONCURRENT_REQUESTS` | `5` | Concurrent API operations |
+| `REQUEST_TIMEOUT` | `30` | HTTP timeout in seconds |
+| `CHECK_VERSIONS` | `true` | Skip unchanged versions only after checking policy health |
+| `FRESH_START` | `false` | Force a refresh using non-destructive diff synchronization |
 
-- **Force cleanup / full rebuild mode**
+If a legitimate upstream release drops below the minimum or crosses the shrink threshold, inspect the source first. Then adjust `MIN_DOMAIN_COUNT` or set `ALLOW_LARGE_SHRINK=true` for that specific run.
 
-  Supports a `FRESH_START=true` environment variable to:
-  - Remove all existing Gateway lists and policies
-  - Recreate everything cleanly using the latest filters
-  Useful for CI workflows or when a full reset is required.
+## GitHub Actions
 
-- **GitHub Workflow integration**
+- **Cloudflare Gateway Adblock Updater** runs every three hours and can also be started manually.
+- **Cloudflare Gateway Cleanup** removes only the updater-owned HaGeZi policy and recognized lists that are not referenced by another Gateway policy. Use it only when you intentionally want to remove this updater.
+- **Delete Gateway Lists by Prefix** defaults to dry-run. It rejects blank/short prefixes and wildcard characters, requires the exact prefix to be entered again before deletion, and skips lists still referenced by any Gateway policy.
+- **Tests** runs an offline unit test suite on supported Python versions.
 
-  Designed to run seamlessly via GitHub Actions or on your local device, making scheduled and hands-off updates easy.
+Updater, cleanup, and generic deletion workflows share a concurrency group so they do not write Gateway resources simultaneously.
 
-# Setup Guide
+## Local usage
 
-## Cloudflare credentials
+Linux/macOS:
 
-- `CLOUDFLARE_ACCOUNT_ID` — Cloudflare account identifier used to build the Gateway API URL.
-- `CLOUDFLARE_API_TOKEN` — API token with Zero Trust/Gateway permissions for the updater to read and manage Gateway lists/policies.
-
-Use the exact names above as repository secrets so workflows can reference them directly (the scripts expect those environment variable names).
-
-### Get the values from Cloudflare Zero Trust
-
-1. Sign in to Cloudflare at [Cloudflare Dashboard](https://dash.cloudflare.com) and open your account (Account Home or any domain dashboard).
-2. Locate your account ID: the long hex-like 32-character string of letters and numbers appears in the dashboard URL. Example URL:
-
-```text
-https://dash.cloudflare.com/1234567890abcdef1234567890abcdef
+```bash
+python -m pip install -r requirements.txt
+export CLOUDFLARE_API_TOKEN="your-token"
+export CLOUDFLARE_ACCOUNT_ID="your-account-id"
+python update_gateway.py
 ```
 
-The `1234567890abcdef1234567890abcdef` portion is your `CLOUDFLARE_ACCOUNT_ID`.
+Windows PowerShell:
 
-1. Create an API token:
-   - Go to your profile's API tokens page: [Cloudflare API-Tokens](https://dash.cloudflare.com/profile/api-tokens)
-   - Click **Create Token** and choose **Create Custom Token**.
-   - Give the token your preferred name.
-   - Add the following under the **Permissions** section:
-     - **Account** | **Zero Trust** | **Read**
-     - **Account** | **Zero Trust** | **Edit**
-   - Click **Continue to summary**, then click **Create Token**.
-   - **Copy the token immediately** as Cloudflare only shows it once.
+```powershell
+python -m pip install -r requirements.txt
+$env:CLOUDFLARE_API_TOKEN = "your-token"
+$env:CLOUDFLARE_ACCOUNT_ID = "your-account-id"
+python update_gateway.py
+```
 
-<img width="3336" height="3984" alt="dash" src="https://github.com/user-attachments/assets/ad9b9b64-c794-4614-8821-2cbb206dfcd1" />
+## Tests
 
-Security note: keep the token secret. Use GitHub repository secrets rather than committing values to the repo. Also, store the token in a safe place outside of GitHub if required.
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
 
-## GitHub Configuration
-
-Next you should create a fork of this project on your GitHub. You can do this by clicking the "**Fork**" button in the top right of my repo's page.
-
-### Add the values to GitHub as Actions secrets
-
-1. Open your GitHub repository and go to **Settings** → **Secrets and variables** → **Actions**.
-2. Click **New repository secret**.
-3. Add the following secrets (exact names):
-   - **Name:** `CLOUDFLARE_API_TOKEN` — **Value:** the API token you copied.
-   - **Name:** `CLOUDFLARE_ACCOUNT_ID` — **Value:** your account ID string.
-
-### Ensure Actions permission and workflow access
-
-- Go to **Settings** → **Actions** → **General** in the repository and confirm workflows are allowed to run.
-
-## GitHub Workflow
-
-You should configure your GitHub Workflow file to suit your needs. The updater workflow in my main branch refers to my personal branch, which you should avoid using. You should edit your workflow file to remove that reference. An example GitHub workflow file should look like this: [Example Workflow File](https://github.com/SeriousHoax/Cloudflare-Gateway-Adblock-Updater/blob/personal/.github/workflows/update-gateway.yml)
+These tests do not contact Cloudflare or mutate account resources.
 
 ## Troubleshooting
 
-- If the action fails immediately with an auth error, double-check the secret names and values.
+- **Policy health check fails:** check the exact Hagezi Pro++ policy's enabled state, action, DNS filter, precedence, and list references.
+- **Source rejected:** inspect the downloaded blocklist and domain count before overriding the guard.
+- **List-capacity guard:** set `MAX_GATEWAY_LISTS` to the quota actually granted to your account.
+- **API error:** verify token permissions, account ID, and Cloudflare API status. Failed reads or writes should fail the run rather than appear successful.
+
+## License
+
+MIT

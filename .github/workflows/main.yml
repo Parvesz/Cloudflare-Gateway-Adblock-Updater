@@ -4,64 +4,46 @@ on:
   workflow_dispatch:
     inputs:
       list_prefix:
-        description: 'Delete lists whose names start with this (e.g. "CGPS List - Chunk")'
+        description: 'Literal list-name prefix (at least 3 characters)'
         required: true
         type: string
       dry_run:
-        description: 'Only preview, do not delete'
+        description: 'Preview only; set false to delete'
         required: true
         default: 'true'
         type: choice
         options: ['true', 'false']
+      confirm_prefix:
+        description: 'For deletion, type the exact prefix again'
+        required: false
+        type: string
+
+concurrency:
+  group: cloudflare-gateway-resource-writes
+  cancel-in-progress: false
+
+permissions:
+  contents: read
 
 jobs:
   delete:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
         with:
-          python-version: '3.x'
-      - run: pip install requests
-      - name: Delete lists
+          python-version: '3.14'
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Delete lists by confirmed prefix
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           PREFIX: ${{ inputs.list_prefix }}
           DRY_RUN: ${{ inputs.dry_run }}
-        run: |
-          python -u - <<'EOF'
-          import os, time, requests
-          acc = os.environ["CLOUDFLARE_ACCOUNT_ID"]
-          h = {"Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"]}
-          base = f"https://api.cloudflare.com/client/v4/accounts/{acc}/gateway/lists"
-          prefix = os.environ["PREFIX"]
-          dry = os.environ["DRY_RUN"] == "true"
-
-          seen, page = {}, 1
-          while True:
-              r = requests.get(base, headers=h, params={"page": page}, timeout=60).json()
-              items = r.get("result") or []
-              new = [l for l in items if l["id"] not in seen]
-              for l in new:
-                  seen[l["id"]] = l
-              if not new:
-                  break
-              page += 1
-              if page > 20:
-                  break
-
-          lists = list(seen.values())
-          targets = [l for l in lists if l["name"].startswith(prefix)]
-          print(f"Total lists: {len(lists)} | Matching '{prefix}': {len(targets)}")
-
-          for l in targets:
-              if dry:
-                  print("WOULD DELETE:", l["name"])
-                  continue
-              for attempt in range(3):
-                  r = requests.delete(f"{base}/{l['id']}", headers=h, timeout=60)
-                  if r.status_code != 429:
-                      break
-                  time.sleep(5)
-              print(("Deleted: " if r.ok else f"FAILED ({r.status_code}): ") + l["name"])
-          EOF
+          CONFIRM_PREFIX: ${{ inputs.confirm_prefix }}
+        run: python -u delete_lists_by_prefix.py
