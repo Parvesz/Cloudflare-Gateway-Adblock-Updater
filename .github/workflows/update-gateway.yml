@@ -44,8 +44,6 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CHECK_VERSIONS: 'true'
           FRESH_START: 'false'
-          MAX_GATEWAY_LISTS: '300'
-          MAX_LISTS_WARNING: '270'
           MIN_DOMAIN_COUNT: '100000'
           MAX_DOMAIN_SHRINK_PERCENT: '50'
         run: python -u update_gateway.py
