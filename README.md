@@ -30,17 +30,20 @@ Cloudflare evaluates policies within a DNS policy builder by ascending precedenc
 - Safe, dry-run-first generic list-prefix deletion that skips lists still referenced by Gateway policies.
 - Offline unit tests.
 
-## Cloudflare account limits
+## Cloudflare account limits and fail-closed quota protection
 
-Cloudflare's published account limits currently list **100 Gateway lists** and **1,000 entries per list for Standard accounts**; Enterprise accounts have a higher per-list entry allowance. Your existing updater has already reported 246 lists, so your account is evidently operating with a higher allowance, legacy quota, or account-specific entitlement. Do not assume the published default and do not lower your current ceiling without checking the actual quota in your Cloudflare dashboard or with Cloudflare support.
+The live account inspection found **246 Gateway lists**, including 246 HaGeZi Pro++ lists. The Cloudflare API endpoints inspected do not expose a confirmed account-specific Gateway list quota. Therefore, the project does not guess the quota or assume that a published plan default applies to this account.
 
-The workflow currently sets:
-- `MAX_GATEWAY_LISTS=300`: maximum temporary total during an update.
-- `MAX_LISTS_WARNING=270`: warning threshold.
+By default, `MAX_GATEWAY_LISTS=0` means **use the current account list count as the temporary ceiling**. This allows normal diff updates that fit into the existing lists, but refuses any update that would need to create extra lists. The guard runs before the first list mutation. It is intentionally fail-closed so an upstream list expansion cannot silently grow account usage.
+
+Only set `MAX_GATEWAY_LISTS` to a higher explicit value after confirming the account's actual allowance in the Cloudflare dashboard or with Cloudflare Support. This is a script-side guard, not a way to increase Cloudflare quota.
+
+Other source safeguards:
 - `MIN_DOMAIN_COUNT=100000`: reject unexpectedly small source files.
 - `MAX_DOMAIN_SHRINK_PERCENT=50`: reject a reduction of over 50% against the current managed domain count.
+- `ALLOW_LARGE_SHRINK=false`: require a reviewed one-run override for an intentional large reduction.
 
-These are script-side safeguards. They do not increase Cloudflare quotas. Change them only to match your actual account allowance and source behavior.
+The live audit also found stale chunk-description denominators (the list descriptions say `/277` while 246 managed lists exist). This is metadata drift; the audit reports it but does not rewrite Cloudflare lists.
 
 ## Setup
 
@@ -49,7 +52,7 @@ These are script-side safeguards. They do not increase Cloudflare quotas. Change
 3. Add these GitHub Actions repository secrets:
    - `CLOUDFLARE_API_TOKEN`
    - `CLOUDFLARE_ACCOUNT_ID`
-4. Review `.github/workflows/update-gateway.yml` and set the list/domain limits for your account.
+4. Keep `MAX_GATEWAY_LISTS` unset (or 0) until you have verified the account's actual list allowance. Review source-size safeguards before the first run.
 5. Run **Cloudflare Gateway Adblock Updater** manually and inspect the workflow log.
 
 Never commit Cloudflare tokens or account secrets.
@@ -58,8 +61,8 @@ Never commit Cloudflare tokens or account secrets.
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `MAX_GATEWAY_LISTS` | `300` | Maximum temporary total Gateway lists |
-| `MAX_LISTS_WARNING` | `270` | Warning threshold |
+| `MAX_GATEWAY_LISTS` | `0` | Maximum temporary Gateway lists; 0 means current account usage (no growth) |
+| `MAX_LISTS_WARNING` | `0` | Warning threshold; 0 uses the effective list ceiling |
 | `MIN_DOMAIN_COUNT` | `100000` | Minimum valid source domains |
 | `MAX_DOMAIN_SHRINK_PERCENT` | `50` | Maximum allowed reduction against current managed domains |
 | `ALLOW_LARGE_SHRINK` | `false` | Explicit one-run override for a reviewed intentional reduction |
@@ -76,6 +79,7 @@ If a legitimate upstream release drops below the minimum or crosses the shrink t
 - **Cloudflare Gateway Cleanup** removes only the updater-owned HaGeZi policy and recognized lists that are not referenced by another Gateway policy. Use it only when you intentionally want to remove this updater.
 - **Delete Gateway Lists by Prefix** defaults to dry-run. It rejects blank/short prefixes and wildcard characters, requires the exact prefix to be entered again before deletion, and skips lists still referenced by any Gateway policy.
 - **Tests** runs an offline unit test suite on supported Python versions.
+- **Cloudflare Gateway Read-only Audit** runs weekly and on demand. It checks policy/list references, stale chunk metadata, and logging privacy recommendations without changing Cloudflare.
 
 Updater, cleanup, and generic deletion workflows share a concurrency group so they do not write Gateway resources simultaneously.
 
@@ -108,11 +112,21 @@ python -m unittest discover -s tests -v
 
 These tests do not contact Cloudflare or mutate account resources.
 
+## Logging privacy recommendations
+
+The read-only audit reports the current Cloudflare logging settings and makes recommendations; it never changes them. Cloudflare's logging API documents that `redact_pii=true` redacts source IP, user email, user ID, device ID, URL, referrer, and user agent from activity logs.
+
+For a privacy-first setup that still retains useful block-event diagnostics, consider:
+- `redact_pii=true`
+- `log_all=false` and `log_blocks=true` for DNS, HTTP, and L4 rule types where blocked-event records are useful.
+
+This is a recommendation, not an automatic change. Review your troubleshooting and retention needs before applying it in the Cloudflare dashboard.
+
 ## Troubleshooting
 
 - **Policy health check fails:** check the exact Hagezi Pro++ policy's enabled state, action, DNS filter, precedence, and list references.
 - **Source rejected:** inspect the downloaded blocklist and domain count before overriding the guard.
-- **List-capacity guard:** set `MAX_GATEWAY_LISTS` to the quota actually granted to your account.
+- **List-capacity guard:** the default ceiling equals current list usage. Set `MAX_GATEWAY_LISTS` higher only after verifying the account-specific allowance.
 - **API error:** verify token permissions, account ID, and Cloudflare API status. Failed reads or writes should fail the run rather than appear successful.
 
 ## License

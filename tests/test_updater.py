@@ -129,6 +129,20 @@ class PolicyHealthTests(unittest.TestCase):
     def test_projected_list_count(self):
         self.assertEqual(updater.estimate_final_list_count(246, 3, 4), 247)
 
+    def test_quota_defaults_to_current_usage(self):
+        self.assertEqual(updater.resolve_gateway_list_limit(0, 246), 246)
+
+    def test_explicit_verified_quota_may_allow_growth(self):
+        self.assertEqual(updater.resolve_gateway_list_limit(300, 246), 300)
+
+    def test_quota_below_current_usage_is_rejected(self):
+        with self.assertRaises(ValueError):
+            updater.resolve_gateway_list_limit(100, 246)
+
+    def test_negative_quota_is_rejected(self):
+        with self.assertRaises(ValueError):
+            updater.resolve_gateway_list_limit(-1, 246)
+
     def test_other_policy_list_references_are_protected(self):
         list_id = "12345678-1234-1234-1234-123456789012"
         rules = [
