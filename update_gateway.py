@@ -586,13 +586,7 @@ async def async_patch_list(session: aiohttp.ClientSession, semaphore: asyncio.Se
                 return True
             elif result['status'] == 400:
                 err_data = result.get('data', {})
-                errors = err_data.get('errors', [])
-                # If every error is just "item not found", the desired state is already achieved
-                if errors and all('not found in list' in e.get('message', '') for e in errors):
-                    logger.info(f"  ✅ {list_name}: items already removed (skipped as no-op)")
-                    await asyncio.sleep(API_DELAY)
-                    return True
-                logger.warning(f"  ⚠️ Failed to patch {list_name}: {result['status']} - {err_data}")
+                logger.warning(f"  ⚠️ Patch rejected for {list_name}: {result['status']} - {err_data}")
                 return False
             else:
                 err_detail = result.get('data', {})
