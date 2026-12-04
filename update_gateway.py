@@ -32,7 +32,7 @@ REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', '30'))
 MAX_RETRIES = 3
 BACKOFF_FACTOR = 5
 CHUNK_SIZE = 1000
-MAX_GATEWAY_LISTS = int(os.environ.get('MAX_GATEWAY_LISTS', '300'))
+MAX_GATEWAY_LISTS = int(os.environ.get('MAX_GATEWAY_LISTS', '0'))  # 0 = fail-closed at current account usage
 MAX_LISTS_WARNING = int(os.environ.get('MAX_LISTS_WARNING', '270'))
 MIN_DOMAIN_COUNT = int(os.environ.get('MIN_DOMAIN_COUNT', '100000'))
 MAX_DOMAIN_SHRINK_PERCENT = float(os.environ.get('MAX_DOMAIN_SHRINK_PERCENT', '50'))
@@ -892,17 +892,22 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     # New lists are created before obsolete empty lists are removed, so guard
     # the temporary peak rather than only the final projected count.
     temporary_list_count = len(cached_lists) + len(chunks_to_create)
-    if temporary_list_count > MAX_GATEWAY_LISTS and temporary_list_count > len(cached_lists):
+    effective_list_limit = resolve_gateway_list_limit(MAX_GATEWAY_LISTS, len(cached_lists))
+    if temporary_list_count > effective_list_limit:
+        quota_mode = "explicit configured ceiling" if MAX_GATEWAY_LISTS else "fail-closed current-usage ceiling"
         raise RuntimeError(
             f"Update may temporarily need {temporary_list_count} Gateway lists "
-            f"(after cleanup: {projected_list_count}), above MAX_GATEWAY_LISTS="
-            f"{MAX_GATEWAY_LISTS}; no list changes were started."
+            f"(after cleanup: {projected_list_count}), above the {quota_mode} "
+            f"of {effective_list_limit}; no list changes were started. "
+            "Verify the account's actual Cloudflare Gateway list allowance before "
+            "setting MAX_GATEWAY_LISTS to a higher value."
         )
-    if temporary_list_count >= MAX_LISTS_WARNING:
+    warning_threshold = MAX_LISTS_WARNING or effective_list_limit
+    if temporary_list_count > warning_threshold:
         logger.warning(
             "⚠️ Peak Gateway list usage may reach %s/%s before cleanup "
             "(projected after cleanup: %s).",
-            temporary_list_count, MAX_GATEWAY_LISTS, projected_list_count
+            temporary_list_count, effective_list_limit, projected_list_count
         )
 
     # Track successful list mutations so a failed batch can be compensated.
@@ -1064,7 +1069,11 @@ if __name__ == "__main__":
     logger.info(f"🆕 Forced refresh (non-destructive): {'YES' if Fresh_Start else 'NO'}")
     logger.info(f"🧬 Check versions: {'ENABLED' if CHECK_VERSIONS else 'DISABLED'}")
     logger.info(f"🏎️ Max concurrent requests: {MAX_CONCURRENT_REQUESTS}")
-    logger.info(f"🧩 List ceiling: {MAX_GATEWAY_LISTS}; warning threshold: {MAX_LISTS_WARNING}\n")
+    logger.info(
+        "🧩 List ceiling: %s; warning threshold: %s",
+        MAX_GATEWAY_LISTS if MAX_GATEWAY_LISTS else "current account usage (fail-closed)",
+        MAX_LISTS_WARNING if MAX_LISTS_WARNING else "ceiling"
+    )
 
     # Cache current rules for version checking from policy descriptions
     ensure_credentials()
