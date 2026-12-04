@@ -1,101 +1,93 @@
 # Cloudflare Gateway Adblock Updater - Cleanup Script
-# Description: 
-# Deletes only the Cloudflare Gateway policies and lists created by update_gateway.py. 
-# Manually created policies are not affected.
-#
-# GitHub: https://github.com/SeriousHoax
-# License: MIT
+# Removes only this updater's own Hagezi Pro++ policy and recognized lists.
 
 import asyncio
 import logging
-import aiohttp
 import sys
 
-# Import shared configuration and helpers from the main script
 from update_gateway import (
-    blocklists, 
-    headers, 
-    base_url, 
-    get_all_paginated, 
-    async_delete_lists_batch,
     api_request,
+    async_delete_lists_batch,
+    base_url,
+    blocklists,
     check_api_response,
+    ensure_credentials,
+    get_all_paginated,
     is_managed_list,
     is_managed_policy,
-    ensure_credentials
 )
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(message)s'
-)async def main():
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+
+async def main() -> bool:
     ensure_credentials()
-    logger.info("🎬 Starting Cloudflare Gateway Adblock Cleanup...")
     logger.warning(
-        "Only updater-owned HaGeZi lists and its exact policy will be removed. "
+        "Only updater-owned HaGeZi resources will be removed. "
         "Other Gateway policies and manually-created lists are preserved."
     )
     try:
         all_policies = get_all_paginated(f"{base_url}/rules")
         all_lists = get_all_paginated(f"{base_url}/lists")
-    except Exception as e:
-        logger.error("🚫 Failed to fetch Gateway state: %s", e)
+    except Exception as exc:
+        logger.error("Failed to fetch initial Gateway state: %s", exc)
         return False
 
-    errors = []
-    total_deleted = 0
-    for bl in blocklists:
-        filter_name = bl['name']
-        policy = next((p for p in all_policies if p.get('name') == filter_name), None)
-        logger.info("🧵 Processing cleanup for: %s", filter_name)
+    failures = []
+    deleted_total = 0
+    for config in blocklists:
+        filter_name = config['name']
+        policy = next((item for item in all_policies if item.get('name') == filter_name), None)
+        logger.info("Processing cleanup for %s", filter_name)
 
-        if policy and is_managed_policy(policy, filter_name):
-            try:
-                response = api_request('DELETE', f"{base_url}/rules/{policy['id']}")
-                check_api_response(response, f"deleting policy {filter_name}")
-                logger.info("  🧹 Deleted updater-owned policy: %s", filter_name)
-            except Exception as e:
-                logger.error("  🚫 Failed to delete policy %s: %s", filter_name, e)
-                errors.append(f"policy:{filter_name}")
-                # Keep lists if the rule may still reference them.
-                continue
-        elif policy:
+        if policy and not is_managed_policy(policy, filter_name):
             logger.warning(
-                "  ⚠️ Policy '%s' is not updater-owned; leaving it and its lists untouched.",
+                "Policy '%s' is not marked as updater-owned. Its lists will not be touched.",
                 filter_name
             )
             continue
 
-        lists_to_delete = [item for item in all_lists if is_managed_list(item, filter_name)]
-        if lists_to_delete:
-            deleted = await async_delete_lists_batch(lists_to_delete)
-            total_deleted += deleted
-            if deleted != len(lists_to_delete):
-                logger.error(
-                    "  🚫 Deleted %s/%s owned lists for %s",
-                    deleted, len(lists_to_delete), filter_name
-                )
-                errors.append(f"lists:{filter_name}")
-        else:
-            logger.info("  ℹ️ No updater-owned lists found.")
+        if policy:
+            try:
+                response = api_request('DELETE', f"{base_url}/rules/{policy['id']}")
+                check_api_response(response, f"deleting updater-owned policy {filter_name}")
+                logger.info("Deleted updater-owned policy %s", filter_name)
+            except Exception as exc:
+                logger.error("Failed to delete policy %s: %s", filter_name, exc)
+                failures.append(f"policy:{filter_name}")
+                # Do not delete list data while an active policy may reference it.
+                continue
 
-    if errors:
-        logger.error("🚫 Cleanup incomplete: %s", ", ".join(errors))
+        owned_lists = [item for item in all_lists if is_managed_list(item, filter_name)]
+        if not owned_lists:
+            logger.info("No updater-owned lists found for %s", filter_name)
+            continue
+
+        deleted = await async_delete_lists_batch(owned_lists)
+        deleted_total += deleted
+        if deleted != len(owned_lists):
+            logger.error(
+                "Deleted %s of %s updater-owned lists for %s",
+                deleted, len(owned_lists), filter_name
+            )
+            failures.append(f"lists:{filter_name}")
+
+    if failures:
+        logger.error("Cleanup incomplete: %s", ', '.join(failures))
         return False
 
-    logger.info("✨ Cleanup completed. Deleted %s updater-owned list(s).", total_deleted)
+    logger.info("Cleanup complete. Deleted %s updater-owned lists.", deleted_total)
     return True
 
 
-("✨ Cleanup completed successfully!")
-
 if __name__ == "__main__":
     try:
-        success = asyncio.run(main())
-        if not success:
+        if not asyncio.run(main()):
             sys.exit(1)
     except KeyboardInterrupt:
-        logger.info("\n🛑 Cleanup cancelled by user.")
-    except Exception as e:
-        logger.error(f"🚫 Unexpected error: {e}", exc_info=True)
+        logger.info("Cleanup cancelled by user.")
+        sys.exit(130)
+    except Exception as exc:
+        logger.error("Unexpected cleanup error: %s", exc, exc_info=True)
+        sys.exit(1)
