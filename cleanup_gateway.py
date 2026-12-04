@@ -15,6 +15,7 @@ from update_gateway import (
     get_all_paginated,
     is_managed_list,
     is_managed_policy,
+    referenced_list_ids,
 )
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
@@ -59,16 +60,31 @@ async def main() -> bool:
                 # Do not delete list data while an active policy may reference it.
                 continue
 
-        owned_lists = [item for item in all_lists if is_managed_list(item, filter_name)]
+        excluded_policy_ids = {policy.get('id')} if policy else set()
+        other_policy_refs = referenced_list_ids(all_policies, excluded_policy_ids)
+        matching_owned_lists = [
+            item for item in all_lists if is_managed_list(item, filter_name)
+        ]
+        protected_lists = [
+            item for item in matching_owned_lists if item.get('id') in other_policy_refs
+        ]
+        owned_lists = [
+            item for item in matching_owned_lists if item.get('id') not in other_policy_refs
+        ]
+        for item in protected_lists:
+            logger.warning(
+                "Keeping list %s because another Gateway policy still references it.",
+                item.get('name', item.get('id'))
+            )
         if not owned_lists:
-            logger.info("No updater-owned lists found for %s", filter_name)
+            logger.info("No unreferenced updater-owned lists found for %s", filter_name)
             continue
 
         deleted = await async_delete_lists_batch(owned_lists)
         deleted_total += deleted
         if deleted != len(owned_lists):
             logger.error(
-                "Deleted %s of %s updater-owned lists for %s",
+                "Deleted %s of %s unreferenced updater-owned lists for %s",
                 deleted, len(owned_lists), filter_name
             )
             failures.append(f"lists:{filter_name}")
