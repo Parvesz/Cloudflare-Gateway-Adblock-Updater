@@ -38,8 +38,8 @@ def main() -> int:
             while True:
                 response = client.get(
                     endpoint,
-                headers=headers,
-                params={"page": page, "per_page": per_page},
+                    headers=headers,
+                    params={"page": page, "per_page": per_page},
                     timeout=60,
                 )
                 if response.status_code == 429:
