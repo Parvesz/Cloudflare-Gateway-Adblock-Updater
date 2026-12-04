@@ -325,6 +325,18 @@ def is_managed_policy(rule: Dict, filter_name: str) -> bool:
     )
 
 
+def referenced_list_ids(rules: List[Dict], excluded_policy_ids: Optional[set] = None) -> set:
+    """Return Gateway list IDs referenced by policies outside the excluded policy IDs."""
+    excluded = excluded_policy_ids or set()
+    referenced = set()
+    for rule in rules:
+        if rule.get('id') in excluded:
+            continue
+        traffic = rule.get('traffic') or ''
+        referenced.update(re.findall(r'\$([0-9a-fA-F-]{32,36})', traffic))
+    return referenced
+
+
 def policy_health_issues(
     rule: Dict, filter_name: str, list_ids: List[str], expected_precedence: Optional[int]
 ) -> List[str]:
@@ -997,15 +1009,24 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
                 f"Only {len(new_list_ids)}/{len(chunks)} new lists were created; policy was not updated."
             )
 
-    # Identify empty lists and prepare final list IDs
-    # If patches caused a list to become empty (and no appends filled it), we should delete it
-    # Check capacities
+    # Identify empty lists and prepare final list IDs. Never delete a list referenced
+    # by another Gateway policy, even if the list was originally created by this updater.
     lists_to_delete = []
     final_list_ids = []
-    
+    other_policy_refs = referenced_list_ids(cached_rules, excluded_policy_ids={
+        rule.get('id') for rule in cached_rules if rule.get('name') == policy_name
+    })
+
     for lst in existing_lists:
         if list_capacities.get(lst['id'], 0) == 0:
-            lists_to_delete.append(lst)
+            if lst['id'] in other_policy_refs:
+                logger.warning(
+                    "⚠️ Keeping empty managed list %s because another Gateway policy references it.",
+                    lst.get('name', lst['id'])
+                )
+                final_list_ids.append(lst['id'])
+            else:
+                lists_to_delete.append(lst)
         else:
             final_list_ids.append(lst['id'])
     
