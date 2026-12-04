@@ -129,6 +129,14 @@ class PolicyHealthTests(unittest.TestCase):
     def test_projected_list_count(self):
         self.assertEqual(updater.estimate_final_list_count(246, 3, 4), 247)
 
+    def test_other_policy_list_references_are_protected(self):
+        list_id = "12345678-1234-1234-1234-123456789012"
+        rules = [
+            {"id": "managed-rule", "traffic": "any(dns.domains[*] in $" + list_id + ")"},
+            {"id": "other-rule", "traffic": "any(dns.domains[*] in $" + list_id + ")"},
+        ]
+        self.assertEqual(updater.referenced_list_ids(rules, {"managed-rule"}), {list_id})
+
 
 if __name__ == "__main__":
     unittest.main()
