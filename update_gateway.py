@@ -649,7 +649,7 @@ def update_policy_for_filter(filter_config: Dict, final_list_ids: List[str],
     if not final_list_ids:
         logger.error("⚠️ Refusing to create a policy with zero managed lists.")
         return False
-    expression = " or ".join([f"any(dns.domains[*] in ${{lid}})" for lid in final_list_ids])
+    expression = " or ".join([f"any(dns.domains[*] in ${lid})" for lid in final_list_ids])
     priority = filter_config.get('priority', 99)
     description = build_description_with_version(
         filter_name, len(final_list_ids), target_domain_count, version
