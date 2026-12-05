@@ -1,111 +1,219 @@
 # Cloudflare Gateway Adblock Updater
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+A Python updater that synchronizes the [HaGeZi Pro++ only-domains blocklist](https://github.com/hagezi/dns-blocklists) into **Cloudflare Zero Trust Gateway DNS** using Cloudflare's native DNS policies and custom lists.
 
-This project updates a **Cloudflare Zero Trust Gateway DNS policy** using the [HaGeZi Pro++ only-domains blocklist](https://github.com/hagezi/dns-blocklists). It uses Cloudflare's built-in Gateway DNS policies and lists. It does not install a separate resolver, proxy, browser extension, or third-party DNS filtering service.
+This project uses Cloudflare Gateway as the filtering layer. It does not install or operate a separate DNS resolver, proxy, browser extension, or third-party filtering service.
 
-## How it fits your Cloudflare setup
+> **Scope:** The updater manages only the HaGeZi Pro++ policy and the custom lists it owns. It does not manage, reorder, or rewrite your other Gateway policies.
 
-The updater owns only:
-- The exact DNS policy named **Hagezi Pro++**.
-- Lists named with the `Hagezi_Pro++_List_` prefix and a matching updater/legacy ownership description.
+## Contents
 
-It does not modify your other native Cloudflare policies or custom lists. In particular, the separate policies visible in your dashboard—**Block - Ads and Trackers**, **Russian**, **ya.ru**, **Block - Security Threats**, **Block - New Domains**, **Block - Anonymizer**, and **Block - Gambling**—are independent and are not managed by this script.
+- [How it works](#how-it-works)
+- [Managed Cloudflare resources](#managed-cloudflare-resources)
+- [Safety and reliability](#safety-and-reliability)
+- [Quota protection](#quota-protection)
+- [List description repair](#list-description-repair)
+- [Auditing and logging privacy](#auditing-and-logging-privacy)
+- [GitHub Actions workflows](#github-actions-workflows)
+- [Setup](#setup)
+- [Configuration](#configuration)
+- [Run locally](#run-locally)
+- [Tests](#tests)
+- [Operational notes](#operational-notes)
+- [Maintenance changes](#maintenance-changes)
+- [License](#license)
 
-Cloudflare evaluates policies within a DNS policy builder by ascending precedence and stops at the first matching policy. Keep narrow exceptions and allow rules ahead of broad block rules. This updater retains its configured precedence (currently `10000`) and does not reorder other rules. Check your dashboard ordering after changing policy precedence.
+## How it works
 
-## Features
+1. Downloads the HaGeZi Pro++ only-domains source, with configured fallback mirrors.
+2. Normalizes domains to lowercase and removes duplicates.
+3. Splits the domain set into chunks of up to 1,000 domains per Cloudflare list.
+4. Reads the existing managed lists and compares their contents with the source.
+5. Applies only the required differences instead of deleting and recreating every list.
+6. Checks that the HaGeZi Pro++ Gateway policy is healthy and references the expected managed lists.
+7. Fails the run when source validation, quota checks, or Cloudflare API operations fail.
 
-- HaGeZi Pro++ source with fallback mirrors.
-- Lowercase normalization and domain deduplication.
-- 1,000-domain list chunks.
-- Diff-based list synchronization rather than full rebuilds.
-- Complete pagination checks when reading existing lists.
-- Cloudflare API success checks for list and policy writes.
-- Policy drift checks for enabled state, action, DNS filter, precedence, and list references.
-- Empty/small/truncated-source protection.
-- Projected list-capacity guard before resource writes.
-- Best-effort rollback of successfully patched lists when another patch in the same batch fails.
-- Serialized GitHub Actions resource writes.
-- Safe, dry-run-first generic list-prefix deletion that skips lists still referenced by Gateway policies.
-- Offline unit tests.
+The updater is designed to avoid unnecessary Cloudflare writes and to stop rather than silently proceed when an important safety check fails.
 
-## Cloudflare account limits and fail-closed quota protection
+## Managed Cloudflare resources
 
-The live account inspection found **246 Gateway lists**, including 246 HaGeZi Pro++ lists. The Cloudflare API endpoints inspected do not expose a confirmed account-specific Gateway list quota. Therefore, the project does not guess the quota or assume that a published plan default applies to this account.
+The updater owns:
 
-By default, `MAX_GATEWAY_LISTS=0` means **use the current account list count as the temporary ceiling**. This allows normal diff updates that fit into the existing lists, but refuses any update that would need to create extra lists. The guard runs before the first list mutation. It is intentionally fail-closed so an upstream list expansion cannot silently grow account usage.
+- The DNS policy named **Hagezi Pro++**.
+- Custom lists with the `Hagezi_Pro++_List_` naming prefix and a matching updater/legacy ownership description.
 
-Only set `MAX_GATEWAY_LISTS` to a higher explicit value after confirming the account's actual allowance in the Cloudflare dashboard or with Cloudflare Support. This is a script-side guard, not a way to increase Cloudflare quota.
+It does **not** manage other policies or unrelated custom lists. For example, policies such as Ads and Trackers, Malware, Security Threats, New Domains, Anonymizer, Gambling, country/domain-specific blocks, and user-created allow rules remain independent of this updater.
 
-Other source safeguards:
-- `MIN_DOMAIN_COUNT=100000`: reject unexpectedly small source files.
-- `MAX_DOMAIN_SHRINK_PERCENT=50`: reject a reduction of over 50% against the current managed domain count.
-- `ALLOW_LARGE_SHRINK=false`: require a reviewed one-run override for an intentional large reduction.
+### Policy ordering
 
-The live audit also found stale chunk-description denominators (the list descriptions say `/277` while 246 managed lists exist). This is metadata drift; the audit reports it but does not rewrite Cloudflare lists.
+Cloudflare evaluates Gateway policies according to their precedence. A matching earlier policy can determine the outcome before a later policy is evaluated. Keep narrow exceptions and allow rules ahead of broad block rules when that is the intended behavior.
 
-## Metadata-only list description repair
+The updater retains its configured HaGeZi policy precedence (currently `10000`) and does not reorder unrelated rules. Review policy order in the Cloudflare dashboard after making any manual precedence changes.
 
-The live inspection found 246 updater-owned HaGeZi Pro++ lists numbered 1 through 246. Of these, 240 descriptions still use the stale denominator `/277`; six already use `/246`. This is description metadata drift, not evidence of missing domains.
+## Safety and reliability
 
-A repair utility is included, but it is **dry-run by default**. It validates the exact managed policy, the complete list-reference set, contiguous list numbering, ownership descriptions, and absence of references from other policies. It plans description-only updates; it does not rebuild lists, upload domains, append/remove items, rename lists, or change policies.
+The updater includes the following safeguards:
 
-Run a preview:
+- **Domain normalization and deduplication** before synchronization.
+- **Chunked lists** with a 1,000-domain target per list.
+- **Diff-based synchronization** to avoid full rebuilds when only a small number of domains change.
+- **Complete pagination checks** when reading existing lists.
+- **Cloudflare API response checks** for list and policy operations.
+- **Policy drift checks** for enabled state, action, DNS filter, precedence, and list references.
+- **Source-size protection** to reject unexpectedly small downloads.
+- **Domain-shrink protection** to catch suspicious upstream reductions.
+- **Projected list-capacity checks** before the first list mutation.
+- **Best-effort rollback** of successfully patched lists if another patch in the same batch fails.
+- **Serialized resource-writing workflows** to prevent updater, cleanup, and deletion jobs from writing Gateway resources simultaneously.
+- **Offline unit tests** that do not contact Cloudflare or change account resources.
+
+A failed read, invalid source, failed validation, or unsuccessful API write should fail the run. Do not interpret a failed workflow as a successful update.
+
+## Quota protection
+
+Cloudflare's API endpoints inspected for this project did not expose a confirmed account-specific Gateway custom-list quota. The updater therefore does not assume that a published plan default is the actual allowance for this account.
+
+By default:
+
+- `MAX_GATEWAY_LISTS=0` means the current account list count is used as the temporary ceiling.
+- Existing lists can be updated when the required changes fit within the current ceiling.
+- An update that would require creating additional lists is refused before the first list mutation.
+
+This is an intentional **fail-closed** behavior. It prevents an upstream list expansion from silently increasing the number of Gateway lists.
+
+Only set `MAX_GATEWAY_LISTS` to a higher explicit value after confirming the actual allowance in the Cloudflare dashboard or with Cloudflare Support. This variable is a local safety limit; it cannot increase Cloudflare's account quota.
+
+## List description repair
+
+The project includes `repair_list_descriptions.py` for correcting stale chunk-description metadata.
+
+The repair utility:
+
+- Is **dry-run by default**.
+- Verifies the exact managed policy and its complete list-reference set.
+- Checks list ownership descriptions and contiguous list numbering.
+- Checks that managed lists are not shared with other Gateway policies.
+- Plans description-only updates.
+- Does not rebuild lists, upload domains, add or remove list items, rename lists, or change Gateway policies.
+- Rechecks the existing description before each write and verifies the item count afterward.
+
+Preview a repair:
 
 ```bash
 python repair_list_descriptions.py
 ```
 
-Only after reviewing the preview, an operator can explicitly apply the exact reviewed number of changes:
+After reviewing the preview, apply only the exact reviewed number of changes:
 
 ```bash
 python repair_list_descriptions.py --apply --expected-change-count 240
 ```
 
-The apply mode sends only each list's existing `name` and corrected `description` to Cloudflare's list-update endpoint (no `items` field), rechecks each description before writing, and verifies the list item count afterward. Do not run apply if the fresh preview no longer reports the reviewed change count. The utility is not scheduled and is not part of the automatic updater workflow.
+Replace `240` with the exact change count reported by your own fresh dry run. Do not reuse an old count if the preview has changed. The apply mode is manual; it is not part of the scheduled updater.
+
+**Maintenance history:** An earlier live audit found 246 updater-owned lists numbered 1–246, with 240 descriptions using the old `/277` denominator and six already using `/246`. The metadata-only repair was subsequently applied to the 240 stale descriptions. The live audit then confirmed all 246 descriptions used `/246`. This was a description correction; it did not change the domain contents or item counts.
+
+## Auditing and logging privacy
+
+The repository includes `gateway_audit.py` and a scheduled read-only audit workflow.
+
+The audit is intended to inspect and report on Gateway configuration, including:
+
+- Managed policy and list references.
+- List numbering and description metadata.
+- Potential ownership/reference inconsistencies.
+- Gateway logging settings and privacy recommendations.
+
+The audit does not change Cloudflare resources.
+
+### Recommended logging posture
+
+For a privacy-conscious setup that still retains useful block-event diagnostics, the project recommends reviewing these settings in Cloudflare:
+
+- PII redaction enabled (`redact_pii=true`).
+- Log all events disabled (`log_all=false`).
+- Blocked events enabled (`log_blocks=true`) for DNS, HTTP, and L4 rule types where blocked-event records are useful.
+
+These are recommendations and account-level settings, not settings automatically changed by the updater or audit script. Review your troubleshooting needs and Cloudflare retention options before changing them.
+
+Cloudflare documents PII redaction for activity logs as covering fields such as source IP, user email, user ID, device ID, URL, referrer, and user agent. Redaction behavior depends on the relevant Cloudflare logging product and configuration; do not assume that every analytics dataset contains the same fields.
+
+## GitHub Actions workflows
+
+The repository includes these workflows:
+
+| Workflow | Purpose |
+|---|---|
+| **Cloudflare Gateway Adblock Updater** | Runs the updater on a schedule and can be started manually. |
+| **Cloudflare Gateway Cleanup** | Removes the updater-owned HaGeZi policy and recognized lists when intentionally uninstalling the updater. |
+| **Delete Gateway Lists by Prefix** | Provides a guarded, dry-run-first way to delete lists matching an exact prefix. |
+| **Cloudflare Gateway Read-only Audit** | Runs a scheduled and manually triggered read-only configuration audit. |
+| **Tests** | Runs the offline unit test suite on supported Python versions. |
+
+### Cleanup and deletion safeguards
+
+- The cleanup workflow is intended for intentional removal of this updater, not routine maintenance.
+- Cleanup recognizes updater-owned resources and skips lists still referenced by another Gateway policy.
+- Generic prefix deletion defaults to dry-run.
+- The deletion tool rejects blank or short prefixes and wildcard characters.
+- Applying a deletion requires entering the exact prefix again.
+- Lists referenced by any Gateway policy are skipped.
+- Updater, cleanup, and generic deletion workflows share a concurrency group to prevent overlapping Gateway writes.
+
+Read the workflow inputs and inspect the dry-run output before applying any destructive operation.
 
 ## Setup
 
-1. Fork this repository.
-2. Create a Cloudflare API token with Account / Zero Trust / Read and Edit permissions.
-3. Add these GitHub Actions repository secrets:
-   - `CLOUDFLARE_API_TOKEN`
-   - `CLOUDFLARE_ACCOUNT_ID`
-4. Keep `MAX_GATEWAY_LISTS` unset (or 0) until you have verified the account's actual list allowance. Review source-size safeguards before the first run.
-5. Run **Cloudflare Gateway Adblock Updater** manually and inspect the workflow log.
+### 1. Fork the repository
 
-Never commit Cloudflare tokens or account secrets.
+Fork this repository to your GitHub account.
 
-## Optional environment variables
+### 2. Create a Cloudflare API token
+
+Create an API token with the Account / Zero Trust permissions required to read and edit Gateway policies and lists. Use the narrowest permissions that allow the workflows to operate.
+
+### 3. Add GitHub Actions secrets
+
+In your fork, open **Settings → Secrets and variables → Actions** and add:
+
+| Secret | Value |
+|---|---|
+| `CLOUDFLARE_API_TOKEN` | Your Cloudflare API token |
+| `CLOUDFLARE_ACCOUNT_ID` | Your Cloudflare account ID |
+
+Do not put tokens, account secrets, or credential-bearing clone URLs in source files, workflow logs, screenshots, or public issues. If a token is exposed, revoke it and create a replacement.
+
+### 4. Review the safety limits
+
+Keep `MAX_GATEWAY_LISTS` unset or set to `0` until you have confirmed your account's actual list allowance. Review the source-size and shrink safeguards before the first run.
+
+### 5. Run the updater
+
+Open **Actions → Cloudflare Gateway Adblock Updater**, start it manually, and inspect the workflow output. Confirm that the policy and list checks pass.
+
+## Configuration
+
+The updater supports these environment variables:
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `MAX_GATEWAY_LISTS` | `0` | Maximum temporary Gateway lists; 0 means current account usage (no growth) |
-| `MAX_LISTS_WARNING` | `0` | Warning threshold; 0 uses the effective list ceiling |
-| `MIN_DOMAIN_COUNT` | `100000` | Minimum valid source domains |
-| `MAX_DOMAIN_SHRINK_PERCENT` | `50` | Maximum allowed reduction against current managed domains |
-| `ALLOW_LARGE_SHRINK` | `false` | Explicit one-run override for a reviewed intentional reduction |
-| `MAX_CONCURRENT_REQUESTS` | `5` | Concurrent API operations |
-| `REQUEST_TIMEOUT` | `30` | HTTP timeout in seconds |
-| `CHECK_VERSIONS` | `true` | Skip unchanged versions only after checking policy health |
-| `FRESH_START` | `false` | Force a refresh using non-destructive diff synchronization |
+| `MAX_GATEWAY_LISTS` | `0` | Maximum temporary Gateway list ceiling. Zero uses the current account list count and prevents growth. |
+| `MAX_LISTS_WARNING` | `0` | Warning threshold. Zero uses the effective list ceiling. |
+| `MIN_DOMAIN_COUNT` | `100000` | Minimum accepted source-domain count. |
+| `MAX_DOMAIN_SHRINK_PERCENT` | `50` | Maximum allowed reduction against the current managed domain count. |
+| `ALLOW_LARGE_SHRINK` | `false` | Explicit one-run override for a reviewed, intentional large reduction. |
+| `MAX_CONCURRENT_REQUESTS` | `5` | Maximum concurrent API operations. |
+| `REQUEST_TIMEOUT` | `30` | HTTP timeout in seconds. |
+| `CHECK_VERSIONS` | `true` | Skip unchanged source versions only after checking policy health. |
+| `FRESH_START` | `false` | Force a source refresh while retaining non-destructive diff synchronization. |
 
-If a legitimate upstream release drops below the minimum or crosses the shrink threshold, inspect the source first. Then adjust `MIN_DOMAIN_COUNT` or set `ALLOW_LARGE_SHRINK=true` for that specific run.
+If an upstream release legitimately falls below the minimum domain count or crosses the shrink threshold, inspect the downloaded source first. Only then adjust `MIN_DOMAIN_COUNT` or use `ALLOW_LARGE_SHRINK=true` for that specific reviewed run.
 
-## GitHub Actions
+Do not raise quota limits or disable source safeguards just to make a failed workflow pass.
 
-- **Cloudflare Gateway Adblock Updater** runs every three hours and can also be started manually.
-- **Cloudflare Gateway Cleanup** removes only the updater-owned HaGeZi policy and recognized lists that are not referenced by another Gateway policy. Use it only when you intentionally want to remove this updater.
-- **Delete Gateway Lists by Prefix** defaults to dry-run. It rejects blank/short prefixes and wildcard characters, requires the exact prefix to be entered again before deletion, and skips lists still referenced by any Gateway policy.
-- **Tests** runs an offline unit test suite on supported Python versions.
-- **Cloudflare Gateway Read-only Audit** runs weekly and on demand. It checks policy/list references, stale chunk metadata, and logging privacy recommendations without changing Cloudflare.
+## Run locally
 
-Updater, cleanup, and generic deletion workflows share a concurrency group so they do not write Gateway resources simultaneously.
-
-## Local usage
-
-Linux/macOS:
+### Linux / macOS
 
 ```bash
 python -m pip install -r requirements.txt
@@ -114,7 +222,7 @@ export CLOUDFLARE_ACCOUNT_ID="your-account-id"
 python update_gateway.py
 ```
 
-Windows PowerShell:
+### Windows PowerShell
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -123,32 +231,73 @@ $env:CLOUDFLARE_ACCOUNT_ID = "your-account-id"
 python update_gateway.py
 ```
 
+Keep credentials in environment variables or a secure secret manager. Never commit a populated `.env` file or paste a live token into a command that may be saved in shell history.
+
 ## Tests
+
+Install the dependencies and run:
 
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-These tests do not contact Cloudflare or mutate account resources.
+The unit tests are offline. They do not contact Cloudflare and do not mutate account resources.
 
-## Logging privacy recommendations
+## Operational notes
 
-The read-only audit reports the current Cloudflare logging settings and makes recommendations; it never changes them. Cloudflare's logging API documents that `redact_pii=true` redacts source IP, user email, user ID, device ID, URL, referrer, and user agent from activity logs.
+- **Policy health check fails:** Verify that the exact HaGeZi policy is enabled, uses the intended block action and DNS filter, has the expected precedence, and references the expected managed lists.
+- **Source rejected:** Inspect the downloaded source, domain count, and any upstream format changes before overriding a safeguard.
+- **List-capacity guard triggered:** Confirm the account's actual allowance before setting a higher `MAX_GATEWAY_LISTS` value.
+- **Description repair proposes unexpected changes:** Do not apply. Check policy references, list ownership descriptions, numbering, and the fresh expected change count.
+- **API error:** Verify the token permissions, account ID, and Cloudflare API status. A failed API operation should not be treated as a successful update.
+- **App or website stops working:** Identify the exact blocked domain and the policy that matched it. Test a narrow, temporary exception only after confirming the domain is required and trustworthy. Do not disable the whole blocklist as a first response.
+- **A list is shared by another policy:** Do not delete it through cleanup or prefix deletion. The safety checks are designed to skip shared references.
 
-For a privacy-first setup that still retains useful block-event diagnostics, consider:
-- `redact_pii=true`
-- `log_all=false` and `log_blocks=true` for DNS, HTTP, and L4 rule types where blocked-event records are useful.
+## Maintenance changes
 
-This is a recommendation, not an automatic change. Review your troubleshooting and retention needs before applying it in the Cloudflare dashboard.
+This section records the major reliability and maintenance work added to the project.
 
-## Troubleshooting
+### 1. Fail-closed list-capacity protection
 
-- **Policy health check fails:** check the exact Hagezi Pro++ policy's enabled state, action, DNS filter, precedence, and list references.
-- **Source rejected:** inspect the downloaded blocklist and domain count before overriding the guard.
-- **List-capacity guard:** the default ceiling equals current list usage. Set `MAX_GATEWAY_LISTS` higher only after verifying the account-specific allowance.
-- **API error:** verify token permissions, account ID, and Cloudflare API status. Failed reads or writes should fail the run rather than appear successful.
+- Added a projected list-capacity check before resource writes.
+- Made `MAX_GATEWAY_LISTS=0` use the current account list count as a temporary ceiling.
+- Prevented automatic list growth unless an operator explicitly configures a verified higher ceiling.
+- Added protection so a source expansion cannot begin a partial update that exceeds the configured ceiling.
+
+### 2. Read-only Gateway audit
+
+- Added `gateway_audit.py`.
+- Added a scheduled and manually triggered GitHub Actions audit.
+- Added checks for managed policy/list references and stale list-description metadata.
+- Added reporting for logging privacy settings and recommendations.
+- Kept the audit read-only: it does not rewrite policies, lists, or logging settings.
+
+### 3. List-description repair utility
+
+- Added `repair_list_descriptions.py`.
+- Made dry-run the default.
+- Added strict checks for the managed policy, complete list references, contiguous numbering, ownership metadata, and cross-policy sharing.
+- Added guarded manual apply with an expected-change-count confirmation.
+- Limited writes to list name/description metadata and verified item counts after updates.
+
+### 4. Tests and workflow safety
+
+- Added or expanded offline unit tests for the updater's safety behavior.
+- Added/maintained a dedicated GitHub Actions test workflow.
+- Serialized updater, cleanup, and generic deletion workflows to avoid concurrent resource writes.
+- Retained dry-run-first behavior and reference checks for deletion tools.
+
+### 5. Live account maintenance
+
+The live account maintenance associated with this project also included:
+
+- Correcting 240 stale HaGeZi list descriptions from the old `/277` denominator to `/246`; all 246 managed descriptions were then verified as `/246`.
+- Reviewing Gateway logging configuration. The account was observed with PII redaction enabled, `log_all=false`, and `log_blocks=true`.
+- Disabling EDNS Client Subnet support (`ecs_support=false`) and DNS64 (`dns64_enabled=false`) in the Gateway DNS location configuration.
+
+These are account-level maintenance actions, not behavior performed by the repository's scheduled updater. ECS and DNS64 settings should be revisited if your network requirements change; disabling ECS can reduce client-subnet exposure to authoritative DNS providers but may affect CDN geographic optimization, while DNS64 is generally needed only for specific IPv6-only/NAT64 environments.
 
 ## License
 
-MIT
+This project is licensed under the MIT License. See [LICENSE](LICENSE).
