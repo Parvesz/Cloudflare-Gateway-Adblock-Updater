@@ -12,6 +12,7 @@ import sys
 import time
 import logging
 import re
+import math
 from typing import Dict, List, Optional
 from datetime import datetime
 
@@ -47,6 +48,8 @@ def _env_float(name: str, default: float, minimum: Optional[float] = None,
         value = float(raw)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a number; received {raw!r}.") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number; received {raw!r}.")
     if minimum is not None and value < minimum:
         raise ValueError(f"{name} must be at least {minimum}; received {value}.")
     if maximum is not None and value > maximum:
