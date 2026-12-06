@@ -25,6 +25,16 @@ class EnvironmentConfigTests(unittest.TestCase):
         finally:
             os.environ.pop("UNIT_TEST_FLOAT", None)
 
+    def test_float_environment_rejects_non_finite_values(self):
+        for raw in ("nan", "inf", "-inf"):
+            os.environ["UNIT_TEST_FLOAT"] = raw
+            try:
+                with self.subTest(raw=raw):
+                    with self.assertRaisesRegex(ValueError, "must be a finite number"):
+                        updater._env_float("UNIT_TEST_FLOAT", 50, minimum=0, maximum=100)
+            finally:
+                os.environ.pop("UNIT_TEST_FLOAT", None)
+
     def test_boolean_environment_requires_explicit_value(self):
         os.environ["UNIT_TEST_BOOL"] = "yes"
         try:
