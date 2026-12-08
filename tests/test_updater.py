@@ -1,5 +1,6 @@
 import os
 import unittest
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("CLOUDFLARE_API_TOKEN", "unit-test-token")
 os.environ.setdefault("CLOUDFLARE_ACCOUNT_ID", "00000000000000000000000000000000")
@@ -193,6 +194,64 @@ class PolicyHealthTests(unittest.TestCase):
             {"id": "other-rule", "traffic": "any(dns.domains[*] in $" + list_id + ")"},
         ]
         self.assertEqual(updater.referenced_list_ids(rules, {"managed-rule"}), {list_id})
+
+
+class PaginationTests(unittest.TestCase):
+    @staticmethod
+    def api_response(items, result_info=None):
+        payload = {"success": True, "result": items}
+        if result_info is not None:
+            payload["result_info"] = result_info
+        response = Mock()
+        response.status_code = 200
+        response.json.return_value = payload
+        return response
+
+    def test_stops_when_gateway_ignores_page_parameter(self):
+        complete_collection = [{"id": f"list-{index}"} for index in range(3)]
+        response = self.api_response(complete_collection)
+        with patch.object(updater, "api_request", return_value=response) as request:
+            result = updater.get_all_paginated("https://example.test/lists", per_page=2)
+
+        self.assertEqual(result, complete_collection)
+        self.assertEqual(request.call_count, 2)
+        self.assertIn("page=2", request.call_args.args[1])
+
+    def test_reads_real_pages_and_deduplicates_overlapping_items(self):
+        first_page = self.api_response(
+            [{"id": "one"}, {"id": "two"}],
+            {"total_count": 3, "per_page": 2},
+        )
+        second_page = self.api_response(
+            [{"id": "two"}, {"id": "three"}],
+            {"total_count": 3, "per_page": 2},
+        )
+        with patch.object(
+            updater, "api_request", side_effect=[first_page, second_page]
+        ) as request:
+            result = updater.get_all_paginated("https://example.test/lists", per_page=2)
+
+        self.assertEqual([item["id"] for item in result], ["one", "two", "three"])
+        self.assertEqual(request.call_count, 2)
+
+    def test_repeated_page_with_incomplete_total_fails_closed(self):
+        page = self.api_response(
+            [{"id": "one"}, {"id": "two"}],
+            {"total_count": 4, "per_page": 2},
+        )
+        with patch.object(updater, "api_request", return_value=page):
+            with self.assertRaisesRegex(RuntimeError, "Repeated page"):
+                updater.get_all_paginated("https://example.test/lists", per_page=2)
+
+    def test_pagination_has_a_hard_page_limit(self):
+        responses = [
+            self.api_response([{"id": "one"}]),
+            self.api_response([{"id": "two"}]),
+        ]
+        with patch.object(updater, "MAX_PAGINATION_PAGES", 2):
+            with patch.object(updater, "api_request", side_effect=responses):
+                with self.assertRaisesRegex(RuntimeError, "MAX_PAGINATION_PAGES=2"):
+                    updater.get_all_paginated("https://example.test/lists", per_page=1)
 
 
 if __name__ == "__main__":
