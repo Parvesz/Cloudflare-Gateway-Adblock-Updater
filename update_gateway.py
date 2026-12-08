@@ -83,7 +83,7 @@ API_DELAY = 0.5
 
 # Async configuration
 MAX_CONCURRENT_REQUESTS = _env_int("MAX_CONCURRENT_REQUESTS", 5, minimum=1)
-MAX_PAGINATION_PAGES = _env_int("MAX_PAGINATION_PAGES", 1000, minimum=1)
+MAX_PAGINATION_PAGES = _env_int("MAX_PAGINATION_PAGES", 100, minimum=1)
 
 # Version tracking configuration
 Fresh_Start = _env_bool("FRESH_START", False)
