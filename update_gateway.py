@@ -12,6 +12,7 @@ import sys
 import time
 import logging
 import re
+import math
 from typing import Dict, List, Optional
 from datetime import datetime
 
@@ -27,25 +28,74 @@ def ensure_credentials() -> None:
     if not api_token or not account_id:
         raise RuntimeError("Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID.")
 
+def _env_int(name: str, default: int, minimum: Optional[int] = None) -> int:
+    """Parse an integer environment setting with an actionable error."""
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be an integer; received {raw!r}.") from exc
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}; received {value}.")
+    return value
+
+
+def _env_float(name: str, default: float, minimum: Optional[float] = None,
+               maximum: Optional[float] = None) -> float:
+    """Parse a floating-point environment setting with range validation."""
+    raw = os.environ.get(name, str(default)).strip()
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a number; received {raw!r}.") from exc
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number; received {raw!r}.")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}; received {value}.")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{name} must be at most {maximum}; received {value}.")
+    return value
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    """Accept only explicit true/false values for boolean environment settings."""
+    raw = os.environ.get(name, str(default)).strip().lower()
+    if raw not in {"true", "false"}:
+        raise ValueError(f"{name} must be 'true' or 'false'; received {raw!r}.")
+    return raw == "true"
+
+
 # Configuration
-REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', '30'))
+REQUEST_TIMEOUT = _env_int("REQUEST_TIMEOUT", 30, minimum=1)
 MAX_RETRIES = 3
 BACKOFF_FACTOR = 5
+MAX_RETRY_DELAY_SECONDS = _env_int("MAX_RETRY_DELAY_SECONDS", 60, minimum=0)
 CHUNK_SIZE = 1000
-MAX_GATEWAY_LISTS = int(os.environ.get('MAX_GATEWAY_LISTS', '0'))  # 0 = fail-closed at current account usage
-MAX_LISTS_WARNING = int(os.environ.get('MAX_LISTS_WARNING', '270'))
-MIN_DOMAIN_COUNT = int(os.environ.get('MIN_DOMAIN_COUNT', '100000'))
-MAX_DOMAIN_SHRINK_PERCENT = float(os.environ.get('MAX_DOMAIN_SHRINK_PERCENT', '50'))
-ALLOW_LARGE_SHRINK = os.environ.get('ALLOW_LARGE_SHRINK', 'false').lower() == 'true'
+MAX_GATEWAY_LISTS = _env_int("MAX_GATEWAY_LISTS", 0, minimum=0)  # 0 = fail-closed at current account usage
+MAX_LISTS_WARNING = _env_int("MAX_LISTS_WARNING", 270, minimum=0)
+MIN_DOMAIN_COUNT = _env_int("MIN_DOMAIN_COUNT", 100000, minimum=0)
+MAX_DOMAIN_SHRINK_PERCENT = _env_float(
+    "MAX_DOMAIN_SHRINK_PERCENT", 50, minimum=0, maximum=100
+)
+ALLOW_LARGE_SHRINK = _env_bool("ALLOW_LARGE_SHRINK", False)
 MANAGED_BY = "Cloudflare-Gateway-Adblock-Updater"
 API_DELAY = 0.5
 
 # Async configuration
-MAX_CONCURRENT_REQUESTS = max(1, int(os.environ.get('MAX_CONCURRENT_REQUESTS', '5')))
+MAX_CONCURRENT_REQUESTS = _env_int("MAX_CONCURRENT_REQUESTS", 5, minimum=1)
 
 # Version tracking configuration
-Fresh_Start = os.environ.get('FRESH_START', 'false').lower() == 'true'
-CHECK_VERSIONS = os.environ.get('CHECK_VERSIONS', 'true').lower() == 'true'
+Fresh_Start = _env_bool("FRESH_START", False)
+CHECK_VERSIONS = _env_bool("CHECK_VERSIONS", True)
+
+
+def bounded_retry_delay(retry_after: Optional[str], fallback: int) -> int:
+    """Parse and cap server-provided retry delays to keep jobs time-bounded."""
+    try:
+        requested = int(retry_after) if retry_after is not None else fallback
+    except (TypeError, ValueError):
+        requested = fallback
+    return min(max(requested, 0), MAX_RETRY_DELAY_SECONDS)
 
 # API base URL
 base_url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/gateway"
@@ -240,7 +290,10 @@ def api_request(method: str, url: str, data: Optional[Dict] = None,
             response = getattr(session, method.lower())(url, **kwargs)
             
             if response.status_code == 429:
-                retry_after = int(response.headers.get('Retry-After', backoff_factor * (2 ** (attempt - 1))))
+                retry_after = bounded_retry_delay(
+                    response.headers.get('Retry-After'),
+                    backoff_factor * (2 ** (attempt - 1))
+                )
                 logger.warning(f"⚠️ Rate limited (429). Waiting {retry_after}s before retry {attempt}/{retries}...")
                 time.sleep(retry_after)
                 continue
@@ -459,7 +512,10 @@ async def async_api_request(session: aiohttp.ClientSession, method: str, url: st
                 kwargs["json"] = data
             async with getattr(session, method.lower())(url, **kwargs) as response:
                 if response.status == 429:
-                    delay = int(response.headers.get('Retry-After', BACKOFF_FACTOR * (2 ** (attempt - 1))))
+                    delay = bounded_retry_delay(
+                        response.headers.get('Retry-After'),
+                        BACKOFF_FACTOR * (2 ** (attempt - 1))
+                    )
                     logger.warning("⚠️ Rate limited (429). Waiting %ss...", delay)
                     await asyncio.sleep(delay)
                     continue
@@ -778,8 +834,8 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     # Sort by chunk number
     try:
         existing_lists.sort(key=lambda x: int(x['name'].replace(list_prefix, '')) if x['name'].replace(list_prefix, '').isdigit() else 999999)
-    except:
-        pass # Fallback if naming is weird
+    except (KeyError, TypeError, ValueError):
+        logger.warning("Could not sort updater-owned lists by numeric chunk suffix.")
         
     logger.info(f"ℹ️ Found {len(existing_lists)} existing lists for {filter_name}")
 
@@ -992,8 +1048,8 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
             try:
                 num = int(lst['name'].replace(list_prefix, ''))
                 current_max_chunk = max(current_max_chunk, num)
-            except:
-                pass
+            except (KeyError, TypeError, ValueError):
+                logger.warning("Ignoring list with a non-numeric chunk suffix: %s", lst.get('name'))
         
         # Determine start index for new chunks to continue numbering from existing lists
         # Example: If List_5 exists, new chunks start at List_6

@@ -7,6 +7,49 @@ os.environ.setdefault("CLOUDFLARE_ACCOUNT_ID", "00000000000000000000000000000000
 import update_gateway as updater
 
 
+class EnvironmentConfigTests(unittest.TestCase):
+    def test_integer_environment_validation(self):
+        self.assertEqual(updater._env_int("UNIT_TEST_INTEGER", 7, minimum=1), 7)
+        os.environ["UNIT_TEST_INTEGER"] = "not-an-int"
+        try:
+            with self.assertRaisesRegex(ValueError, "UNIT_TEST_INTEGER must be an integer"):
+                updater._env_int("UNIT_TEST_INTEGER", 7)
+        finally:
+            os.environ.pop("UNIT_TEST_INTEGER", None)
+
+    def test_float_environment_range_validation(self):
+        os.environ["UNIT_TEST_FLOAT"] = "101"
+        try:
+            with self.assertRaisesRegex(ValueError, "must be at most 100"):
+                updater._env_float("UNIT_TEST_FLOAT", 50, minimum=0, maximum=100)
+        finally:
+            os.environ.pop("UNIT_TEST_FLOAT", None)
+
+    def test_float_environment_rejects_non_finite_values(self):
+        for raw in ("nan", "inf", "-inf"):
+            os.environ["UNIT_TEST_FLOAT"] = raw
+            try:
+                with self.subTest(raw=raw):
+                    with self.assertRaisesRegex(ValueError, "must be a finite number"):
+                        updater._env_float("UNIT_TEST_FLOAT", 50, minimum=0, maximum=100)
+            finally:
+                os.environ.pop("UNIT_TEST_FLOAT", None)
+
+    def test_boolean_environment_requires_explicit_value(self):
+        os.environ["UNIT_TEST_BOOL"] = "yes"
+        try:
+            with self.assertRaisesRegex(ValueError, "must be 'true' or 'false'"):
+                updater._env_bool("UNIT_TEST_BOOL", False)
+        finally:
+            os.environ.pop("UNIT_TEST_BOOL", None)
+
+    def test_retry_after_is_capped_and_invalid_values_fall_back(self):
+        self.assertEqual(updater.bounded_retry_delay("999999", 5), updater.MAX_RETRY_DELAY_SECONDS)
+        self.assertEqual(updater.bounded_retry_delay("-10", 5), 0)
+        self.assertEqual(updater.bounded_retry_delay("invalid", 5), 5)
+        self.assertEqual(updater.bounded_retry_delay(None, 5), 5)
+
+
 class DomainParserTests(unittest.TestCase):
     def test_normalizes_case_and_trailing_dot(self):
         domains, version = updater.parse_blocklist(
