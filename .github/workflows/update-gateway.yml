@@ -15,7 +15,7 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -46,4 +46,5 @@ jobs:
           FRESH_START: 'false'
           MIN_DOMAIN_COUNT: '100000'
           MAX_DOMAIN_SHRINK_PERCENT: '50'
+          MAX_PAGINATION_PAGES: '100'
         run: python -u update_gateway.py

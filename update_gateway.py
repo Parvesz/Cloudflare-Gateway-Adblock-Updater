@@ -83,6 +83,7 @@ API_DELAY = 0.5
 
 # Async configuration
 MAX_CONCURRENT_REQUESTS = _env_int("MAX_CONCURRENT_REQUESTS", 5, minimum=1)
+MAX_PAGINATION_PAGES = _env_int("MAX_PAGINATION_PAGES", 100, minimum=1)
 
 # Version tracking configuration
 Fresh_Start = _env_bool("FRESH_START", False)
@@ -469,37 +470,86 @@ def chunker(seq: List[str], size: int):
         yield seq[i:i + size]
 
 def get_all_paginated(endpoint: str, per_page: int = 100) -> List[Dict]:
-    """Fetch all items from a paginated endpoint."""
-    all_items = []
-    page = 1
-    
-    try:
-        while True:
-            url = f"{endpoint}?per_page={per_page}&page={page}"
+    """Fetch a complete collection while guarding against APIs that ignore page params.
+
+    Some Gateway collection responses omit result_info and return the full collection
+    regardless of the requested page. Duplicate-page detection and a hard page ceiling
+    keep pagination bounded and prevent incomplete snapshots from being trusted.
+    """
+    if per_page < 1:
+        raise ValueError("per_page must be at least 1.")
+
+    all_items: List[Dict] = []
+    seen_item_keys = set()
+    seen_page_signatures = set()
+    started = time.monotonic()
+    safe_endpoint = endpoint.replace(account_id, '[HIDDEN]')
+
+    for page in range(1, MAX_PAGINATION_PAGES + 1):
+        url = f"{endpoint}?per_page={per_page}&page={page}"
+        try:
             response = api_request('GET', url)
-            data = check_api_response(response, f"getting {endpoint} page {page}")
-            
-            items = data.get('result') or []
-            all_items.extend(items)
-            
+            data = check_api_response(response, f"getting {safe_endpoint} page {page}")
+            items = data.get('result')
+            if not isinstance(items, list):
+                raise RuntimeError(f"Invalid result collection from {safe_endpoint} page {page}.")
+            if not items:
+                break
+
+            page_signature = json.dumps(items, sort_keys=True, separators=(',', ':'))
+            if page_signature in seen_page_signatures:
+                result_info = data.get('result_info') or {}
+                total_count = result_info.get('total_count')
+                if total_count is not None and len(all_items) < total_count:
+                    raise RuntimeError(
+                        f"Repeated page {page} from {safe_endpoint} before all "
+                        f"{total_count} records were retrieved ({len(all_items)} unique)."
+                    )
+                logger.warning(
+                    "⚠️ %s returned the same collection on page %s; page parameters "
+                    "may be ignored. Treating the first response as complete.",
+                    safe_endpoint, page
+                )
+                break
+            seen_page_signatures.add(page_signature)
+
+            for item in items:
+                if not isinstance(item, dict):
+                    raise RuntimeError(f"Invalid item in {safe_endpoint} page {page}.")
+                item_id = item.get('id')
+                item_key = ('id', str(item_id)) if item_id is not None else (
+                    'json', json.dumps(item, sort_keys=True, separators=(',', ':'))
+                )
+                if item_key not in seen_item_keys:
+                    seen_item_keys.add(item_key)
+                    all_items.append(item)
+
             result_info = data.get('result_info') or {}
             total_count = result_info.get('total_count')
-            actual_per_page = result_info.get('per_page', per_page)
-
-            if not items or (
-                total_count is not None and page * actual_per_page >= total_count
-            ):
+            if total_count is not None and len(all_items) >= total_count:
                 break
-            
-            page += 1
-            time.sleep(API_DELAY)
-        
-        safe_endpoint = endpoint.replace(account_id, '[HIDDEN]')
-        logger.info(f"☄️ Fetched {len(all_items)} items from {safe_endpoint} ({page} page(s))")
-        return all_items
-    except Exception as e:
-        logger.error(f"🚫 Pagination failed for {endpoint} at page {page}: {e}", exc_info=True)
-        raise
+            if total_count is None and len(items) < per_page:
+                break
+            if page < MAX_PAGINATION_PAGES:
+                time.sleep(API_DELAY)
+        except Exception as e:
+            logger.error(
+                "🚫 Pagination failed for %s at page %s: %s",
+                safe_endpoint, page, e, exc_info=True
+            )
+            raise
+    else:
+        raise RuntimeError(
+            f"Pagination exceeded MAX_PAGINATION_PAGES={MAX_PAGINATION_PAGES} "
+            f"for {safe_endpoint}; refusing to continue with potentially incomplete data."
+        )
+
+    elapsed = time.monotonic() - started
+    logger.info(
+        "☄️ Fetched %s unique items from %s (%s page request(s), %.1fs)",
+        len(all_items), safe_endpoint, page, elapsed
+    )
+    return all_items
 
 # Async API functions
 async def async_api_request(session: aiohttp.ClientSession, method: str, url: str,
@@ -630,31 +680,75 @@ async def async_create_lists_batch(chunks: List[List[str]], filter_name: str,
     
     return [list_id for list_id in results if list_id is not None]
 
-async def async_get_list_items(session: aiohttp.ClientSession, list_id: str) -> List[str]:
-    """Fetch every item page; never return partial data as a complete list."""
-    all_items = []
-    page = 1
+async def async_get_list_items(
+    session: aiohttp.ClientSession,
+    semaphore: asyncio.Semaphore,
+    list_id: str
+) -> List[str]:
+    """Fetch all items for one list under the shared request limit.
+
+    Duplicate-page detection also protects against responses that ignore page
+    parameters or omit pagination metadata.
+    """
+    all_items: List[str] = []
+    seen_values = set()
+    seen_page_signatures = set()
     per_page = 1000
-    while True:
-        url = f"{base_url}/lists/{list_id}/items?per_page={per_page}&page={page}"
-        result = await async_api_request(session, 'GET', url)
-        data = result.get('data', {})
-        if result.get('status') != 200 or data.get('success') is not True:
+
+    async with semaphore:
+        for page in range(1, MAX_PAGINATION_PAGES + 1):
+            url = f"{base_url}/lists/{list_id}/items?per_page={per_page}&page={page}"
+            result = await async_api_request(session, 'GET', url)
+            data = result.get('data', {})
+            if result.get('status') != 200 or data.get('success') is not True:
+                raise RuntimeError(
+                    f"Failed to fetch list {list_id} page {page}: "
+                    f"HTTP {result.get('status')} {data.get('errors', [])}"
+                )
+
+            items = data.get('result')
+            if not isinstance(items, list):
+                raise RuntimeError(f"Invalid item collection for list {list_id}, page {page}.")
+            if not items:
+                break
+
+            page_signature = json.dumps(items, sort_keys=True, separators=(',', ':'))
+            if page_signature in seen_page_signatures:
+                info = data.get('result_info') or {}
+                total = info.get('total_count')
+                if total is not None and len(all_items) < total:
+                    raise RuntimeError(
+                        f"Repeated page {page} for list {list_id} before all "
+                        f"{total} items were retrieved."
+                    )
+                logger.warning(
+                    "⚠️ List %s returned a repeated item page; stopping pagination safely.",
+                    list_id
+                )
+                break
+            seen_page_signatures.add(page_signature)
+
+            for item in items:
+                if isinstance(item, dict) and item.get('value'):
+                    value = item['value']
+                    if value not in seen_values:
+                        seen_values.add(value)
+                        all_items.append(value)
+
+            info = data.get('result_info') or {}
+            total = info.get('total_count')
+            if total is not None and len(all_items) >= total:
+                break
+            if total is None and len(items) < per_page:
+                break
+            if page < MAX_PAGINATION_PAGES:
+                await asyncio.sleep(API_DELAY)
+        else:
             raise RuntimeError(
-                f"Failed to fetch list {list_id} page {page}: "
-                f"HTTP {result.get('status')} {data.get('errors', [])}"
+                f"List-item pagination exceeded MAX_PAGINATION_PAGES="
+                f"{MAX_PAGINATION_PAGES} for list {list_id}."
             )
-        items = data.get('result') or []
-        all_items.extend(
-            item['value'] for item in items
-            if isinstance(item, dict) and item.get('value')
-        )
-        info = data.get('result_info') or {}
-        total = info.get('total_count')
-        if not items or (total is not None and page * per_page >= total):
-            break
-        page += 1
-        await asyncio.sleep(API_DELAY)
+
     return all_items
 
 async def async_patch_list(session: aiohttp.ClientSession, semaphore: asyncio.Semaphore,
@@ -851,10 +945,10 @@ def process_filter_async(filter_config: Dict, cached_lists: List[Dict],
     async def fetch_all_current_content():
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         async with aiohttp.ClientSession(headers=headers) as session:
-            tasks = []
-            for lst in existing_lists:
-                tasks.append(async_get_list_items(session, lst['id']))
-            
+            tasks = [
+                async_get_list_items(session, semaphore, lst['id'])
+                for lst in existing_lists
+            ]
             results = await asyncio.gather(*tasks)
             
             for i, domains in enumerate(results):
@@ -1190,15 +1284,13 @@ if __name__ == "__main__":
         logger.info("\n✅ Script completed successfully!")
         sys.exit(0)
 
-    # Cache current state
-    logger.info("📥 Caching current rules and lists...")
-    try:
-        cached_rules = get_all_paginated(f"{base_url}/rules")
-        cached_lists = get_all_paginated(f"{base_url}/lists")
-        logger.info(f"📋 Cached {len(cached_rules)} rules and {len(cached_lists)} lists\n")
-    except Exception as e:
-        logger.error(f"🚫 Failed to cache rules/lists: {e}", exc_info=True)
-        sys.exit(1)
+    # Reuse the already verified snapshot instead of reading both collections twice.
+    cached_rules = cached_rules_early
+    cached_lists = cached_lists_early
+    logger.info(
+        "📋 Reusing verified snapshot: %s rules and %s lists",
+        len(cached_rules), len(cached_lists)
+    )
 
     # Process filters with async
     stats = {

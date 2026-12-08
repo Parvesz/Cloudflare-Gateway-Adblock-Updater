@@ -33,7 +33,7 @@ This project uses Cloudflare Gateway as the filtering layer. It does not install
 6. Checks that the HaGeZi Pro++ Gateway policy is healthy and references the expected managed lists.
 7. Fails the run when source validation, quota checks, or Cloudflare API operations fail.
 
-The updater is designed to avoid unnecessary Cloudflare writes and to stop rather than silently proceed when an important safety check fails.
+The updater is designed to avoid unnecessary Cloudflare writes and to stop rather than silently proceed when an important safety check fails. Gateway collection reads detect when the API repeats the same page (for example, when a collection endpoint ignores `page` and omits `result_info`) and stop instead of looping indefinitely. Distinct pages are deduplicated by resource ID, and pagination aborts after `MAX_PAGINATION_PAGES` rather than accepting an incomplete snapshot.
 
 ## Managed Cloudflare resources
 
@@ -57,7 +57,7 @@ The updater includes the following safeguards:
 - **Domain normalization and deduplication** before synchronization.
 - **Chunked lists** with a 1,000-domain target per list.
 - **Diff-based synchronization** to avoid full rebuilds when only a small number of domains change.
-- **Complete pagination checks** when reading existing lists.
+- **Bounded pagination** with duplicate-page detection, overlapping-item deduplication, and a hard page limit when reading Gateway collections and list items.
 - **Cloudflare API response checks** for list and policy operations.
 - **Policy drift checks** for enabled state, action, DNS filter, precedence, and list references.
 - **Source-size protection** to reject unexpectedly small downloads.
@@ -198,11 +198,12 @@ The updater supports these environment variables:
 | Variable | Default | Purpose |
 |---|---:|---|
 | `MAX_GATEWAY_LISTS` | `0` | Maximum temporary Gateway list ceiling. Zero uses the current account list count and prevents growth. |
-| `MAX_LISTS_WARNING` | `0` | Warning threshold. Zero uses the effective list ceiling. |
+| `MAX_LISTS_WARNING` | `270` | Warning threshold. Zero uses the effective list ceiling. |
 | `MIN_DOMAIN_COUNT` | `100000` | Minimum accepted source-domain count. |
 | `MAX_DOMAIN_SHRINK_PERCENT` | `50` | Maximum allowed reduction against the current managed domain count. |
 | `ALLOW_LARGE_SHRINK` | `false` | Explicit one-run override for a reviewed, intentional large reduction. |
-| `MAX_CONCURRENT_REQUESTS` | `5` | Maximum concurrent API operations. |
+| `MAX_CONCURRENT_REQUESTS` | `5` | Maximum concurrent API operations, including list-item reads. |
+| `MAX_PAGINATION_PAGES` | `100` | Hard limit for page requests per collection/list read; aborts rather than trusting a potentially incomplete result. |
 | `REQUEST_TIMEOUT` | `30` | HTTP timeout in seconds. |
 | `CHECK_VERSIONS` | `true` | Skip unchanged source versions only after checking policy health. |
 | `FRESH_START` | `false` | Force a source refresh while retaining non-destructive diff synchronization. |
