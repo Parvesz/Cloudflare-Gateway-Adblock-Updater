@@ -4,22 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       probe_count:
-        description: "0 = read-only. 1-10 = temporarily create up to this many empty probe lists, then delete them."
+        description: "0 = read-only. 1-50 = temporarily create up to this many empty probe lists, then delete them."
         required: true
         default: "0"
         type: choice
         options:
           - "0"
           - "1"
-          - "2"
-          - "3"
-          - "4"
           - "5"
-          - "6"
-          - "7"
-          - "8"
-          - "9"
           - "10"
+          - "20"
+          - "30"
+          - "40"
+          - "50"
 
 concurrency:
   group: cloudflare-gateway-resource-writes
