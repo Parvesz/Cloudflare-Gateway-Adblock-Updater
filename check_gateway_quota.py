@@ -20,7 +20,7 @@ import requests
 API_ROOT = "https://api.cloudflare.com/client/v4/accounts"
 PER_PAGE = 100
 MAX_PAGES = 100
-MAX_PROBE_LISTS = 10
+MAX_PROBE_LISTS = 50
 REQUEST_TIMEOUT = 30
 PUBLISHED_GATEWAY_LIST_DEFAULT = 100
 
@@ -53,6 +53,14 @@ def is_quota_rejection(errors: list[dict[str, Any]]) -> bool:
         if QUOTA_ERROR_RE.search(message):
             return True
     return False
+
+
+def validate_probe_count(probe_count: int) -> None:
+    """Reject probe sizes outside the explicit safety bound."""
+    if not 0 <= probe_count <= MAX_PROBE_LISTS:
+        raise ValueError(
+            f"--probe-count must be between 0 and {MAX_PROBE_LISTS}."
+        )
 
 
 class GatewayQuotaChecker:
@@ -301,14 +309,16 @@ def main() -> int:
         type=int,
         default=0,
         help=(
-            "Opt-in active probe: temporarily create up to 1-10 empty Gateway "
+            "Opt-in active probe: temporarily create up to 1-50 empty Gateway "
             "lists, then delete them. Default 0 is read-only."
         ),
     )
     args = parser.parse_args()
 
-    if not 0 <= args.probe_count <= MAX_PROBE_LISTS:
-        parser.error(f"--probe-count must be between 0 and {MAX_PROBE_LISTS}.")
+    try:
+        validate_probe_count(args.probe_count)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     account_id = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
     api_token = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
