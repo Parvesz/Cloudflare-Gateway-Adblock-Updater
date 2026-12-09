@@ -25,8 +25,8 @@ REQUEST_TIMEOUT = 30
 PUBLISHED_GATEWAY_LIST_DEFAULT = 100
 
 QUOTA_ERROR_RE = re.compile(
-    r"(?:maximum|max(?:imum)?|limit|quota).{0,60}(?:gateway\s+)?(?:custom\s+)?lists?\b|"
-    r"(?:gateway\s+)?(?:custom\s+)?lists?.{0,60}(?:maximum|max(?:imum)?|limit|quota)\b|"
+    r"(?:maximum|max(?:imum)?|limit|quota).{0,60}\b(?:gateway\s+)?(?:custom\s+)?lists\b|"
+    r"\b(?:gateway\s+)?(?:custom\s+)?list\s+(?:count|limit|quota)\b|"
     r"too many (?:gateway\s+)?lists?\b",
     re.IGNORECASE,
 )
