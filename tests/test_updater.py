@@ -179,6 +179,9 @@ class PolicyHealthTests(unittest.TestCase):
     def test_explicit_verified_quota_may_allow_growth(self):
         self.assertEqual(updater.resolve_gateway_list_limit(300, 246), 300)
 
+    def test_verified_297_list_minimum_allows_growth_from_247(self):
+        self.assertEqual(updater.resolve_gateway_list_limit(297, 247), 297)
+
     def test_quota_below_current_usage_is_rejected(self):
         with self.assertRaises(ValueError):
             updater.resolve_gateway_list_limit(100, 246)
