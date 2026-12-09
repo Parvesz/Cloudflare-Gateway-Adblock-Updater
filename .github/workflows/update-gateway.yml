@@ -46,5 +46,8 @@ jobs:
           FRESH_START: 'false'
           MIN_DOMAIN_COUNT: '100000'
           MAX_DOMAIN_SHRINK_PERCENT: '50'
+          # Verified 2026-12-09: 247 existing + 50 accepted temporary lists = at least 297.
+          # This is a proven minimum, not Cloudflare's exact maximum.
+          MAX_GATEWAY_LISTS: '297'
           MAX_PAGINATION_PAGES: '100'
         run: python -u update_gateway.py
