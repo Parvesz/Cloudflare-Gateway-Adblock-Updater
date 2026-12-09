@@ -19,6 +19,11 @@ class QuotaClassificationTests(unittest.TestCase):
             {"code": 10000, "message": "Rate limit exceeded; retry later."}
         ]))
 
+    def test_list_item_limit_is_not_list_count_limit(self):
+        self.assertFalse(is_quota_rejection([
+            {"code": 10000, "message": "Maximum number of list items reached."}
+        ]))
+
 
 if __name__ == "__main__":
     unittest.main()
