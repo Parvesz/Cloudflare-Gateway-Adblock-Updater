@@ -1,6 +1,6 @@
 import unittest
 
-from check_gateway_quota import is_quota_rejection
+from check_gateway_quota import is_quota_rejection, validate_probe_count
 
 
 class QuotaClassificationTests(unittest.TestCase):
@@ -23,6 +23,22 @@ class QuotaClassificationTests(unittest.TestCase):
         self.assertFalse(is_quota_rejection([
             {"code": 10000, "message": "Maximum number of list items reached."}
         ]))
+
+
+class ProbeCountValidationTests(unittest.TestCase):
+    def test_probe_count_of_50_is_allowed(self):
+        validate_probe_count(50)
+
+    def test_probe_count_above_50_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "between 0 and 50"):
+            validate_probe_count(51)
+
+    def test_read_only_probe_count_is_allowed(self):
+        validate_probe_count(0)
+
+    def test_negative_probe_count_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "between 0 and 50"):
+            validate_probe_count(-1)
 
 
 if __name__ == "__main__":
