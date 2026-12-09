@@ -83,6 +83,14 @@ This is an intentional **fail-closed** behavior. It prevents an upstream list ex
 
 Only set `MAX_GATEWAY_LISTS` to a higher explicit value after confirming the actual allowance in the Cloudflare dashboard or with Cloudflare Support. This variable is a local safety limit; it cannot increase Cloudflare's account quota.
 
+### Automated quota check
+
+Run **Cloudflare Gateway List Quota Check** from the Actions tab. It is manual-only and defaults to `probe_count=0`, which performs a read-only inventory check and saves a JSON report as a 90-day workflow artifact.
+
+An optional active probe accepts `1`–`10`. It temporarily creates uniquely named empty DOMAIN lists one at a time, stops when Cloudflare returns an explicit quota/limit error, and deletes only the temporary lists created by that run. It verifies cleanup and reports an inferred boundary only when a quota rejection was observed and all probe lists were removed. If all requested probes succeed, it reports only a proven minimum (for example, “at least 257”), not an account maximum. API permission errors, throttling, timeouts, or ambiguous writes are reported as inconclusive rather than being mislabelled as quota limits.
+
+**Caution:** active probing temporarily consumes list slots and performs create/delete API operations. Keep the default at zero unless you intentionally want to run the bounded probe. Never use this workflow as part of the scheduled updater.
+
 ## List description repair
 
 The project includes `repair_list_descriptions.py` for correcting stale chunk-description metadata.
