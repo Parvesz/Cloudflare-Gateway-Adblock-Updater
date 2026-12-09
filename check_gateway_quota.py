@@ -173,6 +173,7 @@ class GatewayQuotaChecker:
 
     def probe(self, initial_lists: list[dict[str, Any]], probe_count: int) -> dict[str, Any]:
         initial_count = len(initial_lists)
+        initial_ids = {str(item["id"]) for item in initial_lists}
         run_tag = uuid.uuid4().hex[:12]
         probe_names = [
             f"QuotaProbe_{run_tag}_{index:02d}"
@@ -248,9 +249,19 @@ class GatewayQuotaChecker:
             if item.get("name") in probe_names
         ]
         cleanup_verified = not remaining_probe_lists
+        final_non_probe_ids = {
+            str(item["id"]) for item in remaining
+            if item.get("name") not in probe_names
+        }
+        inventory_stable = final_non_probe_ids == initial_ids
 
         inferred_limit = None
-        if quota_reached and cleanup_verified and not ambiguous_write:
+        if (
+            quota_reached
+            and cleanup_verified
+            and not ambiguous_write
+            and inventory_stable
+        ):
             inferred_limit = initial_count + created_count
 
         if quota_reached:
@@ -271,6 +282,7 @@ class GatewayQuotaChecker:
                 initial_count + created_count if not quota_reached else None
             ),
             "cleanup_verified": cleanup_verified,
+            "inventory_stable_during_probe": inventory_stable,
             "remaining_probe_lists": remaining_probe_lists,
             "ambiguous_create": ambiguous_write,
             "stop_reason": stop_reason,
