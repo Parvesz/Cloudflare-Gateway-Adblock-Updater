@@ -23,5 +23,5 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install --upgrade pip
       - run: python -m pip install -r requirements.txt
-      - run: python -m compileall -q update_gateway.py cleanup_gateway.py delete_lists_by_prefix.py gateway_audit.py repair_list_descriptions.py tests
+      - run: python -m compileall -q update_gateway.py cleanup_gateway.py delete_lists_by_prefix.py gateway_audit.py repair_list_descriptions.py check_gateway_quota.py tests
       - run: python -m unittest discover -s tests -v
