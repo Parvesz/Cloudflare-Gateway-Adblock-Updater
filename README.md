@@ -71,17 +71,15 @@ A failed read, invalid source, failed validation, or unsuccessful API write shou
 
 ## Quota protection
 
-Cloudflare's API endpoints inspected for this project did not expose a confirmed account-specific Gateway custom-list quota. The updater therefore does not assume that a published plan default is the actual allowance for this account.
+Cloudflare's Gateway list inventory API does not expose an account-specific maximum. A live probe on **2026-12-09** began with 247 lists, successfully created 50 additional temporary empty DOMAIN lists, and verified their cleanup with the original inventory unchanged. This demonstrates support for **at least 297 simultaneous Gateway lists**. No quota rejection occurred, so the exact account maximum remains unknown.
 
-By default:
+The Python script itself remains fail-closed by default:
 
-- `MAX_GATEWAY_LISTS=0` means the current account list count is used as the temporary ceiling.
-- Existing lists can be updated when the required changes fit within the current ceiling.
-- An update that would require creating additional lists is refused before the first list mutation.
+- `MAX_GATEWAY_LISTS=0` uses the current account list count as the temporary ceiling, so local runs do not grow the inventory unless explicitly configured.
+- The repository's scheduled and manually triggered **Cloudflare Gateway Adblock Updater** workflow sets `MAX_GATEWAY_LISTS=297`, the verified minimum demonstrated by the 50-list probe.
+- The updater checks the temporary peak before making list changes. A run that would exceed 297 is refused before the first list mutation.
 
-This is an intentional **fail-closed** behavior. It prevents an upstream list expansion from silently increasing the number of Gateway lists.
-
-Only set `MAX_GATEWAY_LISTS` to a higher explicit value after confirming the actual allowance in the Cloudflare dashboard or with Cloudflare Support. This variable is a local safety limit; it cannot increase Cloudflare's account quota.
+**297 is a verified minimum, not a statement that the account's exact quota is 297.** It is a conservative local ceiling: it allows growth only up to a count Cloudflare has already accepted. Raise it only after a larger successful probe or direct confirmation from Cloudflare. This variable cannot increase Cloudflare's account quota.
 
 ### Automated quota check
 
@@ -89,7 +87,7 @@ Run **Cloudflare Gateway List Quota Check** from the Actions tab. It is manual-o
 
 An optional active probe accepts `1`–`50`. It temporarily creates uniquely named empty DOMAIN lists one at a time, stops when Cloudflare returns an explicit quota/limit error, and deletes only the temporary lists created by that run. It verifies cleanup and reports an inferred boundary only when a quota rejection was observed and all probe lists were removed. If all requested probes succeed, it reports only a proven minimum based on the starting inventory plus the successful creates, not an account maximum. API permission errors, throttling, timeouts, or ambiguous writes are reported as inconclusive rather than being mislabelled as quota limits.
 
-**Caution:** active probing temporarily consumes list slots and performs create/delete API operations. Keep the default at zero unless you intentionally want to run the bounded probe. Never use this workflow as part of the scheduled updater.
+**Caution:** active probing temporarily consumes list slots and performs create/delete API operations. The quota-check workflow defaults to zero (read-only); only run an active probe intentionally. Never use the probe workflow as part of the scheduled updater.
 
 ## List description repair
 
@@ -193,7 +191,7 @@ Do not put tokens, account secrets, or credential-bearing clone URLs in source f
 
 ### 4. Review the safety limits
 
-Keep `MAX_GATEWAY_LISTS` unset or set to `0` until you have confirmed your account's actual list allowance. Review the source-size and shrink safeguards before the first run.
+The repository's updater workflow already sets `MAX_GATEWAY_LISTS=297`, based on the verified minimum described above. Local executions still default to `0` (no list growth) unless you explicitly set the environment variable. Do not raise the workflow ceiling above 297 without new capacity evidence. Review the source-size and shrink safeguards before the first run.
 
 ### 5. Run the updater
 
@@ -205,7 +203,7 @@ The updater supports these environment variables:
 
 | Variable | Default | Purpose |
 |---|---:|---|
-| `MAX_GATEWAY_LISTS` | `0` | Maximum temporary Gateway list ceiling. Zero uses the current account list count and prevents growth. |
+| `MAX_GATEWAY_LISTS` | `0` in the Python script; `297` in the repository updater workflow | Maximum temporary Gateway list ceiling. Zero uses the current account list count and prevents growth. The workflow value of 297 is the verified minimum, not the exact account maximum. |
 | `MAX_LISTS_WARNING` | `270` | Warning threshold. Zero uses the effective list ceiling. |
 | `MIN_DOMAIN_COUNT` | `100000` | Minimum accepted source-domain count. |
 | `MAX_DOMAIN_SHRINK_PERCENT` | `50` | Maximum allowed reduction against the current managed domain count. |
@@ -297,7 +295,15 @@ This section records the major reliability and maintenance work added to the pro
 - Serialized updater, cleanup, and generic deletion workflows to avoid concurrent resource writes.
 - Retained dry-run-first behavior and reference checks for deletion tools.
 
-### 5. Live account maintenance
+### 5. Verified Gateway list capacity
+
+- On 2026-12-09, the account inventory contained 247 lists.
+- Cloudflare accepted 50 additional temporary empty DOMAIN lists, demonstrating support for at least 297 simultaneous lists.
+- All temporary probe lists were deleted and cleanup was verified; the non-probe inventory remained unchanged.
+- No quota rejection occurred, so 297 is recorded as a proven minimum rather than an exact maximum.
+- The scheduled/manual updater workflow uses `MAX_GATEWAY_LISTS=297` as its temporary-peak safety ceiling.
+
+### 6. Live account maintenance
 
 The live account maintenance associated with this project also included:
 
