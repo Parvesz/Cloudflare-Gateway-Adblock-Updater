@@ -44,10 +44,14 @@ class CloudflareAPIError(RuntimeError):
 
 def is_quota_rejection(errors: list[dict[str, Any]]) -> bool:
     """Only classify explicit quota/limit language as a quota boundary."""
-    return any(
-        QUOTA_ERROR_RE.search(str(item.get("message", "")))
-        for item in errors
-    )
+    for item in errors:
+        message = str(item.get("message", ""))
+        # API throttling is not evidence that the account's list capacity is full.
+        if re.search(r"(rate\s+limit|too many requests|requests? per minute)", message, re.I):
+            continue
+        if QUOTA_ERROR_RE.search(message):
+            return True
+    return False
 
 
 class GatewayQuotaChecker:
@@ -275,6 +279,11 @@ class GatewayQuotaChecker:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--output",
+        default="gateway_quota_report.json",
+        help="Path for the JSON report (also uploaded by the GitHub Actions workflow).",
+    )
+    parser.add_argument(
         "--probe-count",
         type=int,
         default=0,
@@ -324,7 +333,28 @@ def main() -> int:
     else:
         exit_code = 0
 
-    print(json.dumps(report, indent=2, sort_keys=True))
+    rendered = json.dumps(report, indent=2, sort_keys=True)
+    print(rendered)
+    with open(args.output, "w", encoding="utf-8") as report_file:
+        report_file.write(rendered + "\\n")
+
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        probe = report.get("probe") or {}
+        with open(summary_path, "a", encoding="utf-8") as summary:
+            summary.write("## Cloudflare Gateway list quota check\\n\\n")
+            summary.write(f"- Current Gateway lists: **{report['gateway_lists_in_use']}**\\n")
+            summary.write(f"- Published default (not account-specific): **{PUBLISHED_GATEWAY_LIST_DEFAULT}**\\n")
+            if args.probe_count:
+                summary.write(f"- Probe outcome: **{probe.get('outcome', 'unknown')}**\\n")
+                summary.write(f"- Temporary lists created: **{probe.get('successful_probe_creates', 0)}**\\n")
+                summary.write(f"- Cleanup verified: **{probe.get('cleanup_verified', False)}**\\n")
+                if probe.get("inferred_account_limit") is not None:
+                    summary.write(f"- Inferred account list limit: **{probe['inferred_account_limit']}**\\n")
+                elif probe.get("at_least_supported_list_count") is not None:
+                    summary.write(f"- Proven support: **at least {probe['at_least_supported_list_count']} lists**\\n")
+            else:
+                summary.write("- Mode: read-only; no Cloudflare resources were created or changed.\\n")
     return exit_code
 
 
