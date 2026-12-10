@@ -12,7 +12,6 @@ import logging
 import os
 import time
 from typing import Any, Callable
-from urllib.parse import urlparse, urlunparse, parse_qsl, urlencode
 
 import aiohttp
 import requests
@@ -133,10 +132,16 @@ def paginate_collection(
         total_pages = info.get("total_pages")
 
         if signature in seen_page_signatures:
-            if total_count is not None and len(output) < int(total_count):
+            incomplete_total = total_count is not None and len(output) < int(total_count)
+            incomplete_pages = total_pages is not None and page <= int(total_pages)
+            if incomplete_total or incomplete_pages:
+                expected = (
+                    f"{total_count} records" if total_count is not None
+                    else f"{total_pages} pages"
+                )
                 raise RuntimeError(
                     f"Repeated page {page} from {endpoint} before all "
-                    f"{total_count} records were retrieved ({len(output)} unique)."
+                    f"{expected} were retrieved ({len(output)} unique records)."
                 )
             log.warning(
                 "%s returned a repeated page %s; stopping after the first complete "
@@ -161,6 +166,11 @@ def paginate_collection(
         if total_count is not None and len(output) >= int(total_count):
             break
         if total_pages is not None and page >= int(total_pages):
+            if total_count is not None and len(output) < int(total_count):
+                raise RuntimeError(
+                    f"Incomplete pagination for {endpoint}: retrieved {len(output)} "
+                    f"records but total_count is {total_count} after {total_pages} pages."
+                )
             break
         if total_count is None and total_pages is None and len(items) < per_page:
             break
