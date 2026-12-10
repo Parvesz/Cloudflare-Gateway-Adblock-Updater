@@ -16,6 +16,14 @@ import math
 from typing import Dict, List, Optional
 from datetime import datetime
 
+from cloudflare_api import (
+    CloudflareClient,
+    async_api_request as shared_async_api_request,
+    bounded_retry_delay as shared_bounded_retry_delay,
+    paginate_collection,
+    parse_response,
+)
+
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(message)s')
 logger = logging.getLogger(__name__)
 
@@ -91,12 +99,8 @@ CHECK_VERSIONS = _env_bool("CHECK_VERSIONS", True)
 
 
 def bounded_retry_delay(retry_after: Optional[str], fallback: int) -> int:
-    """Parse and cap server-provided retry delays to keep jobs time-bounded."""
-    try:
-        requested = int(retry_after) if retry_after is not None else fallback
-    except (TypeError, ValueError):
-        requested = fallback
-    return min(max(requested, 0), MAX_RETRY_DELAY_SECONDS)
+    """Shared bounded Retry-After parser, retaining the updater's public helper."""
+    return shared_bounded_retry_delay(retry_after, fallback, MAX_RETRY_DELAY_SECONDS)
 
 # API base URL
 base_url = f"https://api.cloudflare.com/client/v4/accounts/{account_id}/gateway"
@@ -106,8 +110,16 @@ headers = {
     "Content-Type": "application/json"
 }
 
-session = requests.Session()
-session.headers.update(headers)
+cloudflare_client = CloudflareClient(
+    account_id,
+    api_token,
+    timeout=REQUEST_TIMEOUT,
+    max_retries=MAX_RETRIES,
+    backoff_factor=BACKOFF_FACTOR,
+    max_retry_delay=MAX_RETRY_DELAY_SECONDS,
+    retry_writes=True,
+)
+session = cloudflare_client.session
 
 # Blocklists configuration with explicit priorities
 # Priority order (lower number = higher priority):
@@ -278,60 +290,30 @@ def should_update_filter(
     return False, current_version, "Version unchanged"
 
 # Sync API functions (for non-critical operations)
-def api_request(method: str, url: str, data: Optional[Dict] = None, 
-                retries: int = MAX_RETRIES, backoff_factor: int = BACKOFF_FACTOR, 
-                timeout: int = REQUEST_TIMEOUT) -> requests.Response:
-    """Make API request with retry logic (sync version)."""
-    last_exception = None
-    for attempt in range(1, retries + 1):
-        try:
-            kwargs = {"timeout": timeout}
-            if data:
-                kwargs["json"] = data
-            response = getattr(session, method.lower())(url, **kwargs)
-            
-            if response.status_code == 429:
-                retry_after = bounded_retry_delay(
-                    response.headers.get('Retry-After'),
-                    backoff_factor * (2 ** (attempt - 1))
-                )
-                logger.warning(f"⚠️ Rate limited (429). Waiting {retry_after}s before retry {attempt}/{retries}...")
-                time.sleep(retry_after)
-                continue
-            
-            if response.status_code >= 500 and attempt < retries:
-                sleep_time = backoff_factor * (2 ** (attempt - 1))
-                logger.warning(f"⚠️ Server error {response.status_code}. Retry {attempt}/{retries} in {sleep_time}s...")
-                time.sleep(sleep_time)
-                continue
-            
-            return response
-        except requests.exceptions.RequestException as e:
-            last_exception = e
-            if attempt < retries:
-                sleep_time = backoff_factor * (2 ** (attempt - 1))
-                logger.warning(f"⚠️ Request exception: {e}. Retry {attempt}/{retries} in {sleep_time}s...")
-                time.sleep(sleep_time)
-            else:
-                logger.error(f"🚫 All retries exhausted for {method} {url}")
-                raise last_exception
-    
-    if last_exception:
-        raise last_exception
-    raise Exception(f"Unexpected error in api_request for {method} {url}")
+def api_request(
+    method: str,
+    url: str,
+    data: Optional[Dict] = None,
+    retries: int = MAX_RETRIES,
+    backoff_factor: int = BACKOFF_FACTOR,
+    timeout: int = REQUEST_TIMEOUT,
+) -> requests.Response:
+    """Compatibility wrapper around the repository-wide Cloudflare client."""
+    return cloudflare_client.request(
+        method,
+        url,
+        json=data,
+        retries=retries,
+        backoff_factor=backoff_factor,
+        timeout=timeout,
+        retry_writes=True,
+    )
+
 
 def check_api_response(response: requests.Response, action: str) -> Dict:
-    """Validate API response and return JSON data."""
-    if response.status_code != 200:
-        logger.error(f"🚫 Error {action}: {response.status_code} - {response.text}")
-        raise Exception(f"API error during {action}: {response.status_code}")
-    
-    data = response.json()
-    if not data.get('success', False):
-        logger.error(f"🚫 API success false during {action}: {json.dumps(data)}")
-        raise Exception(f"API returned success=false during {action}")
-    
-    return data
+    """Validate Cloudflare response using the shared response parser."""
+    return parse_response(response, action)
+
 
 def is_valid_domain(domain: str) -> bool:
     """Validate a bare DNS domain from an only-domains source."""
@@ -470,130 +452,53 @@ def chunker(seq: List[str], size: int):
         yield seq[i:i + size]
 
 def get_all_paginated(endpoint: str, per_page: int = 100) -> List[Dict]:
-    """Fetch a complete collection while guarding against APIs that ignore page params.
-
-    Some Gateway collection responses omit result_info and return the full collection
-    regardless of the requested page. Duplicate-page detection and a hard page ceiling
-    keep pagination bounded and prevent incomplete snapshots from being trusted.
-    """
+    """Use the shared defensive paginator with the updater's retry settings."""
     if per_page < 1:
         raise ValueError("per_page must be at least 1.")
 
-    all_items: List[Dict] = []
-    seen_item_keys = set()
-    seen_page_signatures = set()
+    safe_endpoint = endpoint.replace(account_id, "[HIDDEN]")
+
+    def fetch_page(page: int) -> Dict:
+        separator = "&" if "?" in endpoint else "?"
+        url = f"{endpoint}{separator}per_page={per_page}&page={page}"
+        response = api_request("GET", url)
+        return check_api_response(response, f"getting {safe_endpoint} page {page}")
+
     started = time.monotonic()
-    safe_endpoint = endpoint.replace(account_id, '[HIDDEN]')
-
-    for page in range(1, MAX_PAGINATION_PAGES + 1):
-        url = f"{endpoint}?per_page={per_page}&page={page}"
-        try:
-            response = api_request('GET', url)
-            data = check_api_response(response, f"getting {safe_endpoint} page {page}")
-            items = data.get('result')
-            if not isinstance(items, list):
-                raise RuntimeError(f"Invalid result collection from {safe_endpoint} page {page}.")
-            if not items:
-                break
-
-            page_signature = json.dumps(items, sort_keys=True, separators=(',', ':'))
-            if page_signature in seen_page_signatures:
-                result_info = data.get('result_info') or {}
-                total_count = result_info.get('total_count')
-                if total_count is not None and len(all_items) < total_count:
-                    raise RuntimeError(
-                        f"Repeated page {page} from {safe_endpoint} before all "
-                        f"{total_count} records were retrieved ({len(all_items)} unique)."
-                    )
-                logger.warning(
-                    "⚠️ %s returned the same collection on page %s; page parameters "
-                    "may be ignored. Treating the first response as complete.",
-                    safe_endpoint, page
-                )
-                break
-            seen_page_signatures.add(page_signature)
-
-            for item in items:
-                if not isinstance(item, dict):
-                    raise RuntimeError(f"Invalid item in {safe_endpoint} page {page}.")
-                item_id = item.get('id')
-                item_key = ('id', str(item_id)) if item_id is not None else (
-                    'json', json.dumps(item, sort_keys=True, separators=(',', ':'))
-                )
-                if item_key not in seen_item_keys:
-                    seen_item_keys.add(item_key)
-                    all_items.append(item)
-
-            result_info = data.get('result_info') or {}
-            total_count = result_info.get('total_count')
-            if total_count is not None and len(all_items) >= total_count:
-                break
-            if total_count is None and len(items) < per_page:
-                break
-            if page < MAX_PAGINATION_PAGES:
-                time.sleep(API_DELAY)
-        except Exception as e:
-            logger.error(
-                "🚫 Pagination failed for %s at page %s: %s",
-                safe_endpoint, page, e, exc_info=True
-            )
-            raise
-    else:
-        raise RuntimeError(
-            f"Pagination exceeded MAX_PAGINATION_PAGES={MAX_PAGINATION_PAGES} "
-            f"for {safe_endpoint}; refusing to continue with potentially incomplete data."
-        )
-
-    elapsed = time.monotonic() - started
-    logger.info(
-        "☄️ Fetched %s unique items from %s (%s page request(s), %.1fs)",
-        len(all_items), safe_endpoint, page, elapsed
+    items = paginate_collection(
+        safe_endpoint,
+        fetch_page,
+        per_page=per_page,
+        max_pages=MAX_PAGINATION_PAGES,
+        delay=API_DELAY,
+        logger=logger,
     )
-    return all_items
+    logger.info(
+        "☄️ Fetched %s unique items from %s (%.1fs)",
+        len(items), safe_endpoint, time.monotonic() - started,
+    )
+    return items
+
 
 # Async API functions
-async def async_api_request(session: aiohttp.ClientSession, method: str, url: str,
-                            data: Optional[Dict] = None) -> Dict:
-    """Make an async Cloudflare API request with bounded retries."""
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            kwargs = {"timeout": aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)}
-            if data is not None:
-                kwargs["json"] = data
-            async with getattr(session, method.lower())(url, **kwargs) as response:
-                if response.status == 429:
-                    delay = bounded_retry_delay(
-                        response.headers.get('Retry-After'),
-                        BACKOFF_FACTOR * (2 ** (attempt - 1))
-                    )
-                    logger.warning("⚠️ Rate limited (429). Waiting %ss...", delay)
-                    await asyncio.sleep(delay)
-                    continue
-                if response.status >= 500 and attempt < MAX_RETRIES:
-                    delay = BACKOFF_FACTOR * (2 ** (attempt - 1))
-                    logger.warning("⚠️ Server error %s. Retry %s/%s...", response.status, attempt, MAX_RETRIES)
-                    await asyncio.sleep(delay)
-                    continue
-                body = await response.json(content_type=None)
-                if response.status == 400 and method.upper() in ('PATCH', 'POST', 'PUT') and attempt < MAX_RETRIES:
-                    errors = body.get('errors', []) if isinstance(body, dict) else []
-                    if any('not found in list' in e.get('message', '').lower() for e in errors):
-                        return {'status': response.status, 'data': body}
-                    delay = BACKOFF_FACTOR * (2 ** (attempt - 1))
-                    logger.warning("⚠️ Bad request (400) on %s. Retry %s/%s...", method, attempt, MAX_RETRIES)
-                    await asyncio.sleep(delay)
-                    continue
-                if not isinstance(body, dict):
-                    raise RuntimeError(f"Cloudflare returned invalid response for {method} {url}.")
-                return {'status': response.status, 'data': body}
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
-            if attempt < MAX_RETRIES:
-                delay = BACKOFF_FACTOR * (2 ** (attempt - 1))
-                logger.warning("⚠️ Request error: %s. Retry %s/%s...", e, attempt, MAX_RETRIES)
-                await asyncio.sleep(delay)
-            else:
-                raise RuntimeError(f"All retries exhausted for {method} {url}: {e}") from e
-    raise RuntimeError(f"Unexpected error in async_api_request for {method} {url}")
+async def async_api_request(
+    session: aiohttp.ClientSession,
+    method: str,
+    url: str,
+    data: Optional[Dict] = None,
+) -> Dict:
+    """Compatibility wrapper around the shared async Cloudflare request helper."""
+    return await shared_async_api_request(
+        session,
+        method,
+        url,
+        data,
+        timeout=REQUEST_TIMEOUT,
+        retries=MAX_RETRIES,
+        backoff_factor=BACKOFF_FACTOR,
+        max_retry_delay=MAX_RETRY_DELAY_SECONDS,
+    )
+
 
 async def async_delete_list(session: aiohttp.ClientSession, semaphore: asyncio.Semaphore,
                             list_id: str, list_name: str) -> bool:
