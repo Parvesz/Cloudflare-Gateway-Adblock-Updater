@@ -21,6 +21,8 @@ from typing import Any
 
 import requests
 
+from cloudflare_api import CloudflareClient
+
 API_BASE = "https://api.cloudflare.com/client/v4"
 DEFAULT_BATCH_SIZE = 100
 MAX_ALLOWED_TARGET = 10000
@@ -63,13 +65,16 @@ def is_capacity_rejection(errors: Any) -> bool:
 
 
 class GatewayAPI:
+    """Entry-capacity operations using the repository-wide Cloudflare client."""
+
     def __init__(self, account_id: str, token: str) -> None:
-        self.base = f"{API_BASE}/accounts/{account_id}/gateway/lists"
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        })
+        self.client = CloudflareClient(
+            account_id,
+            token,
+            timeout=(15, 60),
+            max_retries=1,
+        )
+        self.base = f"{self.client.base_url}/lists"
 
     def request(
         self,
@@ -79,52 +84,30 @@ class GatewayAPI:
         params: dict[str, str] | None = None,
     ) -> dict:
         try:
-            response = self.session.request(
-                method, url, json=payload, params=params, timeout=(15, 60)
+            response = self.client.request(
+                method,
+                url,
+                json=payload,
+                params=params,
+                timeout=(15, 60),
+                retries=1,
             )
         except requests.RequestException as exc:
             raise ProbeError(f"Network/transport failure ({method}): {exc}") from exc
         try:
             body = response.json()
         except ValueError as exc:
-            raise ProbeError(f"Cloudflare returned non-JSON HTTP {response.status_code}") from exc
+            raise ProbeError(
+                f"Cloudflare returned non-JSON HTTP {response.status_code}"
+            ) from exc
         if not isinstance(body, dict):
-            raise ProbeError(f"Cloudflare returned an invalid response (HTTP {response.status_code})")
-        if response.status_code == 429:
-            raise ProbeError("Cloudflare rate-limited the probe (HTTP 429); this is not a capacity result.")
-        if response.status_code >= 500:
-            raise ProbeError(f"Cloudflare server error HTTP {response.status_code}; capacity is unknown.")
+            raise ProbeError(
+                f"Cloudflare returned an invalid response (HTTP {response.status_code})"
+            )
         return {"status": response.status_code, "body": body}
 
-    def create_list(self, name: str, description: str) -> str:
-        result = self.request("POST", self.base, {
-            "name": name, "type": "DOMAIN", "description": description, "items": []
-        })
-        body = result["body"]
-        list_id = (body.get("result") or {}).get("id")
-        if result["status"] != 200 or body.get("success") is not True or not list_id:
-            raise ProbeError(f"Could not create temporary probe list: {body.get('errors', body)}")
-        return str(list_id)
-
-    def append(self, list_id: str, values: list[str]) -> tuple[bool, dict]:
-        result = self.request("PATCH", f"{self.base}/{list_id}", {
-            "append": [{"value": value} for value in values]
-        })
-        body = result["body"]
-        if result["status"] == 200 and body.get("success") is True:
-            return True, body
-        errors = body.get("errors", [])
-        if is_capacity_rejection(errors):
-            return False, body
-        raise ProbeError(
-            f"Append failed for {len(values)} items (HTTP {result['status']}): "
-            f"{json.dumps(errors, ensure_ascii=False)}. Not classified as a capacity limit."
-        )
-
     def get_count(self, list_id: str) -> int:
-        # The list-details endpoint may omit both count and items. The dedicated
-        # items endpoint exposes the full list size in result_info.total_count,
-        # even when only one item is requested for verification.
+        """Read the total item count without downloading the entire list."""
         result = self.request(
             "GET",
             f"{self.base}/{list_id}/items",
@@ -132,7 +115,9 @@ class GatewayAPI:
         )
         body = result["body"]
         if result["status"] != 200 or body.get("success") is not True:
-            raise ProbeError(f"Could not verify temporary list: {body.get('errors', body)}")
+            raise ProbeError(
+                f"Could not verify temporary list: {body.get('errors', body)}"
+            )
         result_info = body.get("result_info") or {}
         count = result_info.get("total_count")
         if isinstance(count, int) and count >= 0:
@@ -141,11 +126,6 @@ class GatewayAPI:
             "Cloudflare items response did not include result_info.total_count; "
             "refusing to infer the total from a paginated result."
         )
-
-    def delete_list(self, list_id: str) -> bool:
-        result = self.request("DELETE", f"{self.base}/{list_id}")
-        body = result["body"]
-        return result["status"] == 200 and body.get("success") is True
 
 
 def write_report(path: Path, report: dict) -> None:

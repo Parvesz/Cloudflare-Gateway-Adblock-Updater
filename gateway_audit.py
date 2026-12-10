@@ -1,48 +1,25 @@
 """Read-only audit of Cloudflare Gateway DNS lists, policy references, and logging privacy."""
+from __future__ import annotations
+
 import json
-import os
 import re
 import sys
-import requests
 
-ACCOUNT_ID = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip()
-API_TOKEN = os.environ.get("CLOUDFLARE_API_TOKEN", "").strip()
-BASE = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID}/gateway"
-HEADERS = {"Authorization": f"Bearer {API_TOKEN}", "Content-Type": "application/json"}
+from cloudflare_api import CloudflareClient
+
 POLICY_NAME = "Hagezi Pro++"
 LIST_PREFIX = "Hagezi_Pro++_List_"
 
 
-def get_json(path: str, params=None):
-    response = requests.get(BASE + path, headers=HEADERS, params=params, timeout=60)
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("success") is not True:
-        raise RuntimeError(f"Cloudflare API error for {path}: {payload.get('errors', [])}")
-    return payload
-
-
-def get_all(path: str):
-    rows = []
-    page = 1
-    while True:
-        payload = get_json(path, {"page": page, "per_page": 100})
-        batch = payload.get("result") or []
-        rows.extend(batch)
-        info = payload.get("result_info") or {}
-        if not batch or page >= info.get("total_pages", page):
-            break
-        page += 1
-    return rows
-
-
 def main() -> int:
-    if not ACCOUNT_ID or not API_TOKEN:
-        raise RuntimeError("Missing CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN.")
+    client = CloudflareClient.from_env()
+    client.ensure_credentials()
 
-    rules = get_all("/rules")
-    lists = get_all("/lists")
-    logging = get_json("/logging").get("result") or {}
+    # The shared paginator handles ignored page parameters, overlapping pages,
+    # missing pagination metadata, and hard page limits consistently.
+    rules = client.get_all("/rules", per_page=100, max_pages=100, delay=0.1)
+    lists = client.get_all("/lists", per_page=100, max_pages=100, delay=0.1)
+    logging = client.request_json("GET", "/logging", action="reading Gateway logging settings").get("result") or {}
 
     policy = next((rule for rule in rules if rule.get("name") == POLICY_NAME), None)
     managed = [
@@ -61,7 +38,6 @@ def main() -> int:
     for rule in rules:
         all_refs.update(re.findall(r"\$([0-9a-fA-F-]{36})", rule.get("traffic") or ""))
 
-    managed_ids = {item.get("id") for item in managed}
     missing_refs = sorted(policy_refs - {item.get("id") for item in lists})
     unreferenced_managed = sorted(
         item.get("name") for item in managed if item.get("id") not in policy_refs
@@ -141,8 +117,8 @@ def main() -> int:
             "account_specific_limit_confirmed": False,
             "note": (
                 "The audit does not infer a quota from current usage. The updater defaults "
-                "to the current list count and refuses list growth unless MAX_GATEWAY_LISTS "
-                "is explicitly set after the account allowance is verified."
+                "to current usage and refuses list growth unless MAX_GATEWAY_LISTS is "
+                "explicitly set after the account allowance is verified."
             ),
         },
         "logging_privacy": privacy,
@@ -150,6 +126,7 @@ def main() -> int:
         "issues": issues,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
+    client.close()
     return 1 if issues else 0
 
 

@@ -17,6 +17,8 @@ from typing import Any
 
 import requests
 
+from cloudflare_api import CloudflareAPIError, CloudflareClient
+
 API_ROOT = "https://api.cloudflare.com/client/v4/accounts"
 PER_PAGE = 100
 MAX_PAGES = 100
@@ -30,17 +32,6 @@ QUOTA_ERROR_RE = re.compile(
     r"too many (?:gateway\s+)?lists?\b",
     re.IGNORECASE,
 )
-
-
-class CloudflareAPIError(RuntimeError):
-    def __init__(self, status: int, errors: list[dict[str, Any]]):
-        self.status = status
-        self.errors = errors
-        detail = "; ".join(
-            f"{item.get('code', '?')}: {item.get('message', 'unknown error')}"
-            for item in errors
-        ) or "no error details returned"
-        super().__init__(f"Cloudflare API returned HTTP {status}: {detail}")
 
 
 def is_quota_rejection(errors: list[dict[str, Any]]) -> bool:
@@ -64,13 +55,16 @@ def validate_probe_count(probe_count: int) -> None:
 
 
 class GatewayQuotaChecker:
+    """List-count quota operations built on the shared Cloudflare client."""
+
     def __init__(self, account_id: str, api_token: str):
-        self.base_url = f"{API_ROOT}/{account_id}/gateway"
-        self.session = requests.Session()
-        self.session.headers.update({
-            "Authorization": f"Bearer {api_token}",
-            "Content-Type": "application/json",
-        })
+        self.client = CloudflareClient(
+            account_id,
+            api_token,
+            timeout=REQUEST_TIMEOUT,
+            max_retries=1,
+        )
+        self.base_url = f"{self.client.base_url}/lists"
 
     def request(
         self,
@@ -80,79 +74,23 @@ class GatewayQuotaChecker:
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        response = self.session.request(
+        return self.client.request_json(
             method,
-            self.base_url + path,
+            path,
             params=params,
             json=body,
+            action=f"{method.upper()} {path}",
             timeout=REQUEST_TIMEOUT,
+            retries=1,
         )
-        try:
-            payload = response.json()
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Cloudflare returned non-JSON data for {method} {path} "
-                f"(HTTP {response.status_code})."
-            ) from exc
-
-        if response.status_code >= 400 or payload.get("success") is not True:
-            errors = payload.get("errors") or []
-            if not isinstance(errors, list):
-                errors = [{"message": str(errors)}]
-            raise CloudflareAPIError(response.status_code, errors)
-
-        return payload
 
     def get_all_lists(self) -> list[dict[str, Any]]:
-        """Read the complete Gateway list inventory with bounded pagination."""
-        rows: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        seen_pages: set[str] = set()
-
-        for page in range(1, MAX_PAGES + 1):
-            payload = self.request(
-                "GET", "/lists",
-                params={"page": page, "per_page": PER_PAGE},
-            )
-            batch = payload.get("result")
-            if not isinstance(batch, list):
-                raise RuntimeError("Gateway list inventory response is not a list.")
-            if not batch:
-                break
-
-            signature = json.dumps(batch, sort_keys=True, separators=(",", ":"))
-            info = payload.get("result_info") or {}
-            total_count = info.get("total_count")
-
-            if signature in seen_pages:
-                if total_count is not None and len(rows) < int(total_count):
-                    raise RuntimeError(
-                        "Gateway repeated a list page before the declared "
-                        f"total was retrieved ({len(rows)}/{total_count})."
-                    )
-                # Some Gateway accounts return the full collection and omit
-                # result_info even when a page parameter is supplied.
-                break
-            seen_pages.add(signature)
-
-            for item in batch:
-                if not isinstance(item, dict) or not item.get("id"):
-                    raise RuntimeError("Gateway returned a malformed list record.")
-                item_id = str(item["id"])
-                if item_id not in seen_ids:
-                    seen_ids.add(item_id)
-                    rows.append(item)
-
-            if total_count is not None and len(rows) >= int(total_count):
-                break
-            if total_count is None and len(batch) < PER_PAGE:
-                break
-        else:
-            raise RuntimeError(
-                f"Gateway list pagination exceeded the {MAX_PAGES}-page safety cap."
-            )
-
-        return rows
+        """Read the complete list inventory with shared bounded pagination."""
+        return self.client.get_all(
+            "/lists",
+            per_page=PER_PAGE,
+            max_pages=MAX_PAGES,
+        )
 
     def create_probe_list(self, name: str) -> str:
         payload = self.request(
