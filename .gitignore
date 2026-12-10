@@ -1,40 +1,35 @@
-# Byte-compiled / optimized / DLL files
+# Python bytecode
 __pycache__/
 *.py[cod]
 *$py.class
 
-# Virtual environments (if used locally)
+# Virtual environments
 .venv/
 venv/
 env/
 
-# Local environment variables
+# Local secrets
 .env
-.env.*.local
+.env.*
+!.env.example
 
-# Python tooling cache
+# Python tooling caches and coverage
 .pytest_cache/
 .cache/
 .coverage
 htmlcov/
-
-# Type checker caches
 .mypy_cache/
 
-# IDE / editor directories
+# IDE / editor files
 .idea/
 .vscode/
 
-# OS generated files
+# OS-generated files
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs and generated capacity reports
 logs/
 *.log
-
-# Test environment
-test
-.test
-*.bat
-*.cmd
+gateway_quota_report.json
+gateway_entry_capacity_report.json
