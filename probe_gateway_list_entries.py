@@ -71,9 +71,17 @@ class GatewayAPI:
             "Content-Type": "application/json",
         })
 
-    def request(self, method: str, url: str, payload: dict | None = None) -> dict:
+    def request(
+        self,
+        method: str,
+        url: str,
+        payload: dict | None = None,
+        params: dict[str, str] | None = None,
+    ) -> dict:
         try:
-            response = self.session.request(method, url, json=payload, timeout=(15, 60))
+            response = self.session.request(
+                method, url, json=payload, params=params, timeout=(15, 60)
+            )
         except requests.RequestException as exc:
             raise ProbeError(f"Network/transport failure ({method}): {exc}") from exc
         try:
@@ -114,18 +122,25 @@ class GatewayAPI:
         )
 
     def get_count(self, list_id: str) -> int:
-        result = self.request("GET", f"{self.base}/{list_id}")
+        # The list-details endpoint may omit both count and items. The dedicated
+        # items endpoint exposes the full list size in result_info.total_count,
+        # even when only one item is requested for verification.
+        result = self.request(
+            "GET",
+            f"{self.base}/{list_id}/items",
+            params={"per_page": "1"},
+        )
         body = result["body"]
         if result["status"] != 200 or body.get("success") is not True:
             raise ProbeError(f"Could not verify temporary list: {body.get('errors', body)}")
-        data = body.get("result") or {}
-        count = data.get("count")
-        if isinstance(count, int):
+        result_info = body.get("result_info") or {}
+        count = result_info.get("total_count")
+        if isinstance(count, int) and count >= 0:
             return count
-        items = data.get("items")
-        if isinstance(items, list):
-            return len(items)
-        raise ProbeError("Cloudflare response did not include a verifiable list count.")
+        raise ProbeError(
+            "Cloudflare items response did not include result_info.total_count; "
+            "refusing to infer the total from a paginated result."
+        )
 
     def delete_list(self, list_id: str) -> bool:
         result = self.request("DELETE", f"{self.base}/{list_id}")

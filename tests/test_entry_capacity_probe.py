@@ -1,6 +1,41 @@
 import unittest
 
-from probe_gateway_list_entries import is_capacity_rejection
+from probe_gateway_list_entries import GatewayAPI, ProbeError, is_capacity_rejection
+
+
+class EntryCapacityVerificationTests(unittest.TestCase):
+    def setUp(self):
+        self.api = GatewayAPI("account-id", "token")
+
+    def test_reads_total_count_from_paginated_items_endpoint(self):
+        calls = []
+        self.api.request = lambda method, url, payload=None, params=None: (
+            calls.append((method, url, params))
+            or {
+                "status": 200,
+                "body": {
+                    "success": True,
+                    "result_info": {"count": 1, "per_page": 1, "total_count": 1234},
+                    "result": [{"value": "example.invalid"}],
+                },
+            }
+        )
+        self.assertEqual(self.api.get_count("list-id"), 1234)
+        self.assertEqual(calls, [
+            ("GET", f"{self.api.base}/list-id/items", {"per_page": "1"})
+        ])
+
+    def test_does_not_guess_total_from_paginated_items(self):
+        self.api.request = lambda *args, **kwargs: {
+            "status": 200,
+            "body": {
+                "success": True,
+                "result_info": {"count": 1, "per_page": 1},
+                "result": [{"value": "example.invalid"}],
+            },
+        }
+        with self.assertRaises(ProbeError):
+            self.api.get_count("list-id")
 
 
 class EntryCapacityClassificationTests(unittest.TestCase):
