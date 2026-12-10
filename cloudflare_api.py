@@ -179,8 +179,9 @@ def paginate_collection(
             time.sleep(delay)
     else:
         raise RuntimeError(
-            f"Pagination exceeded the {max_pages}-page safety cap for {endpoint}; "
-            "refusing to trust a potentially incomplete snapshot."
+            f"Pagination exceeded MAX_PAGINATION_PAGES={max_pages} "
+            f"({max_pages}-page safety cap) for {endpoint}; refusing to trust "
+            "a potentially incomplete snapshot."
         )
 
     return output
