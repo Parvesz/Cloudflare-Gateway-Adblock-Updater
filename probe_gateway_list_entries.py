@@ -106,6 +106,27 @@ class GatewayAPI:
             )
         return {"status": response.status_code, "body": body}
 
+    def get_count(self, list_id: str) -> int:
+        """Read the total item count without downloading the entire list."""
+        result = self.request(
+            "GET",
+            f"{self.base}/{list_id}/items",
+            params={"per_page": "1"},
+        )
+        body = result["body"]
+        if result["status"] != 200 or body.get("success") is not True:
+            raise ProbeError(
+                f"Could not verify temporary list: {body.get('errors', body)}"
+            )
+        result_info = body.get("result_info") or {}
+        count = result_info.get("total_count")
+        if isinstance(count, int) and count >= 0:
+            return count
+        raise ProbeError(
+            "Cloudflare items response did not include result_info.total_count; "
+            "refusing to infer the total from a paginated result."
+        )
+
 
 def write_report(path: Path, report: dict) -> None:
     path.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
